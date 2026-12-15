@@ -24,6 +24,8 @@ test('サブタスクを追加し、未完了のサブタスクが残る親を�
 
   // 親を完了 → D1 → すべて完了
   await taskPanel(page).getByRole('button', { name: '閉じる' }).click()
+  // パネルが閉じきる前だと、パネルの中の同じ名前のチェックボックスと区別できない
+  await expect(taskPanel(page)).toBeHidden()
   await page.getByRole('checkbox', { name: `「${parent}」を完了にする` }).click()
   const dialog = page.getByRole('alertdialog', { name: '未完了のサブタスクが2件あります。すべて完了にしますか？' })
   await dialog.getByRole('button', { name: 'すべて完了' }).click()

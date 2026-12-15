@@ -1,6 +1,6 @@
 # Orbit
 
-自分専用のタスク管理アプリ。PC のブラウザで使い、データは自分の PC の中だけに保存する。
+自分専用のタスク管理アプリ。PC のブラウザで使い、データは自分の PC の中だけに保存する。PC なしで iPad だけで使える版もある（[iPad で使う](#ipad-で使うpc-なし)）。
 
 > **名前の由来**：自分の「今日」を中心に、すべてのタスクがその周りを回っている――というイメージ。ロゴの惑星が今日、軌道を回る衛星がこれからのタスク。
 >
@@ -99,6 +99,36 @@ ChatGPT などのチャットAIに作業を分割してもらい、その結果�
 
 > **H2 のバージョンを上げるとき**：H2 のデータファイルはメジャーバージョン間で互換性がない。`backend/pom.xml` の `h2.version` を上げる前に必ずエクスポートし、上げたあと（空の DB で起動して）インポートで戻す。
 
+## iPad で使う（PC なし）
+
+PC がオフでも iPad だけで使える版がある。サーバーは使わず、アプリはブラウザの中だけで動き、データは iPad の中に保存する。画面・操作・バックアップの形式は PC 版と同じ。
+
+### 最初の1回だけ：公開の設定
+
+1. GitHub のリポジトリの **Settings → Pages → Build and deployment → Source** を「**GitHub Actions**」にする
+2. `main` に push すると、`.github/workflows/deploy-ipad.yml` がテスト・ビルドして公開する（Actions タブの「Run workflow」から手動でも動かせる）
+3. 公開先：`https://<GitHub ユーザー名>.github.io/mytask-manager/`
+
+### iPad での準備
+
+1. iPad の Safari で上の URL を開く
+2. 共有ボタン →「**ホーム画面に追加**」。以後はホーム画面のアイコンから開く
+   - Safari のタブのまま使うと、しばらく開かなかったときに Safari がデータを消すことがある。ホーム画面に追加すると、この消去の対象から外れる
+3. 一度開けば、以後はオフライン（機内モードなど）でも開ける。アプリの更新は、ネットにつながった状態で開いたときに取り込まれる
+
+### データについて
+
+- **データは iPad の中だけ**にある（PC 版と自動では同期しない）。設定画面の先頭「保存場所」に、場所と消える条件を出している
+- **PC から移す**：PC 版の設定 →「JSONをエクスポート」→ AirDrop や iCloud Drive で iPad に送る → iPad 版の設定 →「JSONをインポート」。逆向きも同じ手順。インポートは相手のデータを**すべて置き換える**（足し合わせはしない）
+- **自動バックアップ**は iPad の中に毎日1回（直近14日分）。iPad ごと失うと一緒に消えるので、ときどき「JSONをエクスポート」で共有メニューから「ファイル」（iCloud Drive）に保存しておくこと
+- 「コピー先」フォルダーの設定は iPad 版にはない
+
+### 仕組み（開発者向け）
+
+- `npm run build:ipad`（`vite build --mode standalone`）で `frontend/dist-ipad` に作る。`.env.standalone` で `VITE_STANDALONE=1` になり、`src/standalone/` が `/api` への `fetch` を横取りして、バックエンド（Java）と同じ処理をブラウザの中（IndexedDB）で行う。PC 版のビルドにはこのコードは入らない
+- 公開先のパスは環境変数 `ORBIT_BASE`（例：`/mytask-manager/`）で指定する。PWA 用の `manifest.webmanifest`・Service Worker（`sw.js`）・`404.html` はビルド時に作る
+- バックエンドとの食い違いは「同じリクエスト列を両方に送って応答を比べる」テスト（`src/standalone/parity.test.ts`）で確かめる。データを書き込むので、普段使いではない空のバックエンドを別ポートで起動してから実行する：`ORBIT_PARITY_URL=http://127.0.0.1:18080 TZ=Asia/Tokyo npx vitest run src/standalone/parity.test.ts`
+
 ## 開発
 
 | 用途 | コマンド | 場所 |
@@ -111,11 +141,14 @@ ChatGPT などのチャットAIに作業を分割してもらい、その結果�
 | 型チェック・ビルド | `npm run build` | `frontend/` |
 | lint | `npm run lint`（oxlint） | `frontend/` |
 | E2E テスト | `npm run e2e`（Playwright） | `frontend/` |
+| iPad 版の起動 | `npm run dev:ipad`（バックエンド不要） | `frontend/` |
+| iPad 版のビルド | `npm run build:ipad`（出力は `dist-ipad/`） | `frontend/` |
+| iPad 版の E2E テスト | `npm run e2e:ipad`（同じテストをバックエンドなしで実行） | `frontend/` |
 
 - **テスト用の DB**：バックエンドのテストはメモリ上の DB を使う（`src/test/resources/config/application.yml`）。普段使いのデータには触れない
 - **E2E テストの実行環境**：バックエンド（18080）とフロントエンド（15173）を、空の一時 DB（OS の一時フォルダーの `mytask-e2e-*`）で自動起動する
   - 普段使いのアプリを起動したままでも実行できる
-  - ブラウザは Windows の Edge を使うので、ダウンロードは不要
+  - ブラウザは Windows の Edge を使うので、ダウンロードは不要（Windows 以外では環境変数 `PW_CHROMIUM_PATH` で Chromium の場所を指定できる。iPad 版の E2E のみ）
 - **日時を固定したテスト**：「今日」「期限切れ」「繰り返しの生成」は `java.time.Clock` を注入しているので、テストでは日時を固定・移動して確認できる（`MutableClock`）
 
 ## 構成

@@ -206,3 +206,8 @@
 .storagePath .path {
   overflow-wrap: anywhere;
 }
+
+/* iPad 版で、ホーム画面に追加していないときの注意。下の一覧と離す */
+.installNote {
+  margin-bottom: 16px;
+}

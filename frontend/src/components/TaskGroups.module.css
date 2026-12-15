@@ -90,3 +90,24 @@
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
+
+/* タッチ操作：行とチェックボックスを大きくしたぶん（TaskRow.module.css）、ガイド線の位置を合わせる */
+@media (pointer: coarse) {
+  .subtaskItem::before,
+  .subtaskItem::after {
+    left: 60px;
+  }
+
+  .subtaskItem:first-child::before {
+    top: -13px;
+  }
+
+  .subtaskItem::after {
+    width: 44px;
+  }
+
+  .groupAction {
+    padding: 6px 12px;
+    font-size: 13px;
+  }
+}
