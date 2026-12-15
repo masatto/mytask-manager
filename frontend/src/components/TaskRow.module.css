@@ -166,3 +166,81 @@ button.expander:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
+
+/*
+ * タッチ操作（iPad など）：マウスを乗せられないので「明日へ」を常に出し、指で押しやすい大きさにする。
+ * 行・チェック・開閉ボタンを大きくし、サブタスクの字下げもそれに合わせる
+ * （余白 12 ＋ 開閉 28 ＋ チェック 22 ＋ 優先度の場所 22 ＋ 間隔 10×3 ＝ 114px）
+ */
+@media (hover: none) {
+  .rowAction {
+    opacity: 1;
+  }
+
+  .row:hover {
+    background: none;
+  }
+
+  .selected,
+  .selected:hover {
+    background: var(--color-accent-soft);
+  }
+}
+
+@media (pointer: coarse) {
+  .row {
+    min-height: 48px;
+  }
+
+  .checkbox {
+    width: 22px;
+    height: 22px;
+  }
+
+  .title {
+    padding: 12px 0;
+    font-size: 15px;
+  }
+
+  .expander {
+    width: 28px;
+    height: 28px;
+    font-size: 14px;
+    line-height: 28px;
+  }
+
+  .rowAction {
+    padding: 6px 12px;
+    font-size: 13px;
+  }
+
+  .subtask {
+    padding-left: 114px;
+    min-height: 44px;
+  }
+
+  .subtask .title {
+    padding: 10px 0;
+    font-size: 14px;
+  }
+}
+
+/*
+ * 幅が狭いとき（iPad の Split View や縦長の窓）：期限の列は幅を固定せず、
+ * タイトルは省略せずに折り返して、必ず読めるようにする
+ */
+@media (max-width: 760px) {
+  .title {
+    min-width: 4em;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .due {
+    width: auto;
+  }
+
+  .due:empty {
+    display: none;
+  }
+}

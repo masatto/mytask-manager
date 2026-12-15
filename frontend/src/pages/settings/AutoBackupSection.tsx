@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { backupKeys, runBackupNow } from '../../api/backup.ts'
 import { useAutoBackupStatus } from '../../hooks/useBackup.ts'
 import { formatDateTime } from '../../lib/date.ts'
+import { IS_STANDALONE } from '../../standalone/mode.ts'
 import { useToast } from '../../toast/useToast.ts'
 import { MirrorSetting } from './MirrorSetting.tsx'
 import styles from './settings.module.css'
@@ -40,10 +41,17 @@ export function AutoBackupSection({ onRestore, disabled }: AutoBackupSectionProp
         <p className={styles.description}>読み込み中…</p>
       ) : (
         <>
-          <p className={styles.description}>
-            アプリの起動時と、日付が変わったとき（0時過ぎ。スリープしていたときは復帰後）に1回、手動バックアップと同じ JSON を自動で保存し、直近{data.keep}
-            日分を残します（保存場所は上の「② 自動バックアップ」）。「復元」で、その時点の状態に戻せます。
-          </p>
+          {IS_STANDALONE ? (
+            <p className={styles.description}>
+              アプリを開いたときと、日付が変わったときに1回、手動バックアップと同じ JSON をこの端末の中に自動で保存し、直近
+              {data.keep}日分を残します。「復元」で、その時点の状態に戻せます。端末が壊れたときに備えて、手動バックアップも取ってください。
+            </p>
+          ) : (
+            <p className={styles.description}>
+              アプリの起動時と、日付が変わったとき（0時過ぎ。スリープしていたときは復帰後）に1回、手動バックアップと同じ JSON を自動で保存し、直近{data.keep}
+              日分を残します（保存場所は上の「② 自動バックアップ」）。「復元」で、その時点の状態に戻せます。
+            </p>
+          )}
           {data.files.length === 0 ? (
             <p className={styles.meta}>まだ保存されていません</p>
           ) : (
@@ -75,7 +83,10 @@ export function AutoBackupSection({ onRestore, disabled }: AutoBackupSectionProp
               )}
             </ul>
           )}
-          <MirrorSetting current={data.mirrorDirectory} error={data.mirrorError} files={data.mirrorFiles} />
+          {/* iPad 版にはフォルダーがないので、コピー先は使わない */}
+          {!IS_STANDALONE && (
+            <MirrorSetting current={data.mirrorDirectory} error={data.mirrorError} files={data.mirrorFiles} />
+          )}
           <div className={styles.row}>
             <button
               type="button"
@@ -85,7 +96,9 @@ export function AutoBackupSection({ onRestore, disabled }: AutoBackupSectionProp
             >
               {runNow.isPending ? '保存中…' : '今すぐバックアップ'}
             </button>
-            <span className={styles.meta}>今日の分を今の内容で作り直します（コピー先にも写します）</span>
+            <span className={styles.meta}>
+              {IS_STANDALONE ? '今日の分を今の内容で作り直します' : '今日の分を今の内容で作り直します（コピー先にも写します）'}
+            </span>
           </div>
         </>
       )}

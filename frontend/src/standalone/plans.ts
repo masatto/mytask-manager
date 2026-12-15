@@ -1,0 +1,455 @@
+import type { PlanImportResult, PlanImportRow } from '../api/planImport.ts'
+import type { Plan, PlanState, PlanStep, SubtaskSchedule } from '../api/plans.ts'
+import type { FieldError } from '../api/client.ts'
+import type { Priority } from '../api/types.ts'
+import { checkAreaExists } from './areas.ts'
+import { BodyReader, notFound, unreadable, validationErrors } from './errors.ts'
+import { remainingEstimate, sumMinutes, totalEstimate } from './estimates.ts'
+import type { Db, TaskRow } from './store.ts'
+import { changeStatus, isDone, newTask } from './tasks.ts'
+import { daysBetween, nowIso, parseDate, parseTime, plusDays, today } from './time.ts'
+
+/** 計画の取り込みと進み具合（バックエンドの PlanImportService・PlanProgressService・SubtaskScheduler。api-design 9・11章） */
+
+// ---- サブタスクの期限の割り振り（SubtaskScheduler） ---------------------------------
+
+/** 期間の始まり。前のステップの期限の翌日。期限がない・それが過ぎているなら今日 */
+function windowStart(previousDue: string | null, day: string): string {
+  if (previousDue === null) {
+    return day
+  }
+  const next = plusDays(previousDue, 1)
+  return next < day ? day : next
+}
+
+/** 目安時間の割合で日付を進め、最後のサブタスクが親の期限に来るようにする */
+function spread(start: string, due: string, estimates: (number | null)[]): string[] {
+  if (estimates.length === 0) {
+    return []
+  }
+  const days = daysBetween(start, due) + 1
+  if (days <= 1) {
+    return estimates.map(() => due)
+  }
+  const present = estimates.filter((e): e is number => e !== null && e > 0)
+  const fallback = present.length === 0 ? 1 : present.reduce((a, b) => a + b, 0) / present.length
+  const weights = estimates.map((e) => (e === null || e <= 0 ? fallback : e))
+  const total = weights.reduce((a, b) => a + b, 0)
+  const dates: string[] = []
+  let cumulative = 0
+  for (const weight of weights) {
+    cumulative += weight
+    // 割り算の誤差で 2.0000001 のような値を 3 に切り上げないよう、わずかに引いてから切り上げる
+    const index = Math.ceil((cumulative / total) * days - 1e-9) - 1
+    dates.push(plusDays(start, Math.min(Math.max(index, 0), days - 1)))
+  }
+  return dates
+}
+
+// ---- 計画の取り込み（PlanImportService） ---------------------------------------------
+
+type ParsedTask = {
+  title: string
+  memo: string | null
+  dueDate: string | null
+  dueTime: string | null
+  priority: Priority
+  done: boolean
+  estimateMinutes: number | null
+  subtasks: ParsedTask[]
+  scheduled: boolean
+}
+
+const TITLE_REQUIRED = 'タイトルは必須です'
+const TITLE_SIZE = 'タイトルは200文字以内にしてください'
+const MEMO_SIZE = 'メモは10000文字以内にしてください'
+const ESTIMATE_RANGE = '目安時間は1〜9999分にしてください'
+
+type RawTask = {
+  title: string
+  memo: string | null
+  dueDate: string | null
+  dueTime: string | null
+  priority: string | null
+  done: boolean | null
+  estimateMinutes: number | null
+}
+
+function readRawTask(r: BodyReader): RawTask {
+  return {
+    title: r.requiredText('title', 200, TITLE_REQUIRED, TITLE_SIZE),
+    memo: r.optionalText('memo', 10000, MEMO_SIZE),
+    dueDate: r.string('dueDate'),
+    dueTime: r.string('dueTime'),
+    priority: r.string('priority'),
+    done: r.boolean('done'),
+    estimateMinutes: r.estimate('estimateMinutes', ESTIMATE_RANGE),
+  }
+}
+
+/** 日付・時刻・優先度を解釈する。誤りはすべての項目について集めてから返す */
+function parseOne(path: string, t: RawTask, subtasks: ParsedTask[], errors: FieldError[]): ParsedTask {
+  let date: string | null = null
+  if (t.dueDate !== null) {
+    date = parseDate(t.dueDate)
+    if (date === null) {
+      errors.push({ field: `${path}.dueDate`, message: '日付は YYYY-MM-DD で指定してください' })
+    }
+  }
+  let time: string | null = null
+  if (t.dueTime !== null) {
+    time = parseTime(t.dueTime)
+    if (time === null) {
+      errors.push({ field: `${path}.dueTime`, message: '時刻は HH:mm で指定してください' })
+    }
+    if (t.dueDate === null) {
+      errors.push({ field: `${path}.dueTime`, message: '時刻だけの期限は設定できません。日付も指定してください' })
+    }
+  }
+  let priority: Priority = 'MEDIUM'
+  if (t.priority !== null) {
+    const upper = t.priority.trim().toUpperCase()
+    if (upper === 'HIGH' || upper === 'MEDIUM' || upper === 'LOW') {
+      priority = upper
+    } else {
+      errors.push({ field: `${path}.priority`, message: '優先度は HIGH / MEDIUM / LOW のどれかです' })
+    }
+  }
+  return {
+    title: t.title.trim(),
+    memo: t.memo === null || t.memo.trim() === '' ? null : t.memo,
+    dueDate: date,
+    dueTime: time,
+    priority,
+    done: t.done === true,
+    estimateMinutes: t.estimateMinutes,
+    subtasks,
+    scheduled: false,
+  }
+}
+
+function scheduleImported(tasks: ParsedTask[], day: string): ParsedTask[] {
+  let previousDue: string | null = null
+  return tasks.map((task) => {
+    const target = task.dueDate !== null && !task.done
+    const result = target ? { ...task, subtasks: scheduledSubtasks(task, windowStart(previousDue, day)) } : task
+    // 完了の親の期限は次の期間を縛らない
+    if (task.done) {
+      previousDue = null
+    } else if (task.dueDate !== null) {
+      previousDue = task.dueDate
+    }
+    return result
+  })
+}
+
+function scheduledSubtasks(parent: ParsedTask, start: string): ParsedTask[] {
+  const targetIndexes = parent.subtasks.flatMap((s, i) => (s.dueDate === null && !s.done ? [i] : []))
+  const dates = spread(
+    start,
+    parent.dueDate!,
+    targetIndexes.map((i) => parent.subtasks[i].estimateMinutes),
+  )
+  const subtasks = [...parent.subtasks]
+  targetIndexes.forEach((i, k) => {
+    subtasks[i] = { ...subtasks[i], dueDate: dates[k], dueTime: null, scheduled: true }
+  })
+  return subtasks
+}
+
+export function importPlan(db: Db, body: unknown, dryRun: boolean): PlanImportResult {
+  const r = new BodyReader(body)
+  const areaId = r.integer('areaId')
+  const scheduleSubtasks = r.boolean('scheduleSubtasks')
+  const rawTasks = r.array('tasks')
+  if (rawTasks === null || rawTasks.length === 0) {
+    r.addError('tasks', 'タスクが1件もありません')
+  } else if (rawTasks.length > 100) {
+    r.addError('tasks', '親タスクは100件までです')
+  }
+  const raws = (rawTasks ?? []).map((t, i) => {
+    const tr = r.nested(`tasks[${i}]`, t)
+    if (tr === null) {
+      throw unreadable()
+    }
+    const task = readRawTask(tr)
+    const rawSubs = tr.array('subtasks')
+    if (rawSubs !== null && rawSubs.length > 50) {
+      tr.addError('subtasks', 'サブタスクは50件までです')
+    }
+    const subs = (rawSubs ?? []).map((s, j) => {
+      const sr = tr.nested(`subtasks[${j}]`, s)
+      if (sr === null) {
+        throw unreadable()
+      }
+      return readRawTask(sr)
+    })
+    return { task, subs }
+  })
+  r.check()
+
+  checkAreaExists(db, areaId, 'areaId')
+  const errors: FieldError[] = []
+  let parsed = raws.map(({ task, subs }, i) => {
+    const path = `tasks[${i}]`
+    const subtasks = subs.map((s, j) => parseOne(`${path}.subtasks[${j}]`, s, [], errors))
+    return parseOne(path, task, subtasks, errors)
+  })
+  if (errors.length > 0) {
+    throw validationErrors(errors)
+  }
+  if (scheduleSubtasks !== false) {
+    parsed = scheduleImported(parsed, today())
+  }
+  const now = nowIso()
+  const seen = new Set<string>()
+  const rows: PlanImportRow[] = []
+  let created = 0
+  for (const p of parsed) {
+    const duplicate = seen.has(p.title) || db.tasks.some((t) => t.parentId === null && t.title === p.title)
+    seen.add(p.title)
+    let id: number | null = null
+    if (!duplicate) {
+      created++
+      if (!dryRun) {
+        id = save(db, p, areaId, now)
+      }
+    }
+    rows.push({
+      action: duplicate ? 'SKIP_DUPLICATE' : 'CREATE',
+      id,
+      title: p.title,
+      dueDate: p.dueDate,
+      dueTime: p.dueTime,
+      priority: p.priority,
+      done: p.done,
+      estimateMinutes: p.estimateMinutes,
+      subtasks: p.subtasks.map((s) => ({
+        title: s.title,
+        done: s.done,
+        estimateMinutes: s.estimateMinutes,
+        dueDate: s.dueDate,
+        scheduled: s.scheduled,
+      })),
+    })
+  }
+  return { created, skipped: rows.length - created, tasks: rows }
+}
+
+function save(db: Db, p: ParsedTask, areaId: number | null, now: string): number {
+  const fields = (t: ParsedTask, parentId: number | null) => ({
+    title: t.title,
+    memo: t.memo,
+    dueDate: t.dueDate,
+    dueTime: t.dueTime,
+    priority: t.priority,
+    parentId,
+    areaId,
+    estimateMinutes: t.estimateMinutes,
+  })
+  const parent = newTask(db, fields(p, null), now)
+  let anyDone = false
+  for (const s of p.subtasks) {
+    const sub = newTask(db, fields(s, parent.id), now)
+    // 親を完了にするなら、サブタスクもすべて完了にする
+    if (p.done || s.done) {
+      changeStatus(sub, 'DONE', now)
+      anyDone = true
+    }
+  }
+  if (p.done) {
+    changeStatus(parent, 'DONE', now)
+  } else if (anyDone) {
+    changeStatus(parent, 'IN_PROGRESS', now)
+  }
+  return parent.id
+}
+
+// ---- 計画の進み具合（PlanProgressService） ------------------------------------------
+
+/**
+ * 「韓国語学習 Step3: …」「expense-flow Step10：…」「読書 第2回: …」。1つ目のグループが計画名、2つ目が番号。
+ * Java の正規表現と同じく、空白は ASCII の空白だけを数える。
+ */
+const STEP_TITLE = /^(.+?)[ \t\n\v\f\r]+[^ \t\n\v\f\r]*?(\d+)[^ \t\n\v\f\r]*?[ \t\n\v\f\r]*[:：]/
+const MIN_STEPS = 2
+
+type StepTask = { task: TaskRow; planName: string; number: number }
+
+export function parseStepTitle(title: string): { planName: string; number: number } | null {
+  const m = STEP_TITLE.exec(title)
+  return m ? { planName: m[1].trim(), number: Number.parseInt(m[2], 10) } : null
+}
+
+function stepsByPlanName(db: Db, areaId: number | null): Map<string, StepTask[]> {
+  const byName = new Map<string, StepTask[]>()
+  for (const task of db.tasks.filter((t) => t.parentId === null).sort((a, b) => a.id - b.id)) {
+    if (areaId !== null && task.areaId !== areaId) {
+      continue
+    }
+    const title = parseStepTitle(task.title)
+    if (title) {
+      const list = byName.get(title.planName) ?? []
+      list.push({ task, ...title })
+      byName.set(title.planName, list)
+    }
+  }
+  return byName
+}
+
+function subtasksByParent(db: Db): Map<number, TaskRow[]> {
+  const map = new Map<number, TaskRow[]>()
+  for (const t of [...db.tasks].sort((a, b) => a.id - b.id)) {
+    if (t.parentId !== null) {
+      const list = map.get(t.parentId) ?? []
+      list.push(t)
+      map.set(t.parentId, list)
+    }
+  }
+  return map
+}
+
+function sortedByNumber(steps: StepTask[]): StepTask[] {
+  return [...steps].sort((a, b) => a.number - b.number || a.task.id - b.task.id)
+}
+
+/** 期限（日付）を過ぎた未完了のタスク。今日が期限のものはまだ遅れではない */
+function isOverdueOn(task: TaskRow, day: string): boolean {
+  return !isDone(task) && task.dueDate !== null && task.dueDate < day
+}
+
+/** 期限を割り振れるサブタスク：期限のある未完了のステップの下で、期限のない未完了のもの（作成順） */
+function unscheduledSubtasks(step: TaskRow, subtasks: TaskRow[]): TaskRow[] {
+  if (isDone(step) || step.dueDate === null) {
+    return []
+  }
+  return subtasks.filter((s) => !isDone(s) && s.dueDate === null)
+}
+
+function toStep(stepTask: StepTask, subtasks: TaskRow[], day: string): PlanStep {
+  const task = stepTask.task
+  const overdueSubtasks = isDone(task) ? 0 : subtasks.filter((s) => isOverdueOn(s, day)).length
+  return {
+    id: task.id,
+    title: task.title,
+    number: stepTask.number,
+    status: task.status,
+    dueDate: task.dueDate,
+    overdue: isOverdueOn(task, day) || overdueSubtasks > 0,
+    estimateMinutes: totalEstimate(task, subtasks),
+    remainingMinutes: remainingEstimate(task, subtasks),
+    subtasksDone: subtasks.filter(isDone).length,
+    subtasksTotal: subtasks.length,
+    overdueSubtasks,
+  }
+}
+
+function toPlan(stepTasks: StepTask[], subs: Map<number, TaskRow[]>, day: string): Plan {
+  const steps = sortedByNumber(stepTasks).map((s) => toStep(s, subs.get(s.task.id) ?? [], day))
+  const doneSteps = steps.filter((s) => s.status === 'DONE').length
+  const overdueSteps = steps.filter((s) => s.overdue).length
+  const state: PlanState = doneSteps === steps.length ? 'DONE' : overdueSteps > 0 ? 'BEHIND' : 'ON_TRACK'
+  const totalMinutes = sumMinutes(steps.map((s) => s.estimateMinutes))
+  // 完了のステップは残り 0 を返すので、目安が1つもない計画で「残り 0」にならないよう全体に合わせて null にする
+  const remainingMinutes = totalMinutes === null ? null : sumMinutes(steps.map((s) => s.remainingMinutes))
+  const dues = steps.map((s) => s.dueDate).filter((d): d is string => d !== null)
+  const finalDueDate = dues.length === 0 ? null : dues.reduce((a, b) => (b > a ? b : a))
+  const daysLeft = finalDueDate === null ? null : daysBetween(day, finalDueDate) + 1
+  const nextStep = steps.find((s) => s.status !== 'DONE')
+  const unscheduled = stepTasks.reduce((n, s) => n + unscheduledSubtasks(s.task, subs.get(s.task.id) ?? []).length, 0)
+  const weeklyMinutesNeeded =
+    state === 'DONE' || remainingMinutes === null || remainingMinutes === 0 || daysLeft === null || daysLeft <= 0
+      ? null
+      : Math.ceil((remainingMinutes * 7) / daysLeft)
+  return {
+    name: stepTasks[0].planName,
+    areaId: stepTasks[0].task.areaId,
+    state,
+    totalSteps: steps.length,
+    doneSteps,
+    overdueSteps,
+    totalMinutes,
+    remainingMinutes,
+    finalDueDate,
+    daysLeft,
+    weeklyMinutesNeeded,
+    nextStepId: nextStep?.id ?? null,
+    unscheduledSubtasks: unscheduled,
+    steps,
+  }
+}
+
+/** 進行中の計画を上に、その中では最終期限の近い順（期限なしは後ろ） */
+function planOrder(a: Plan, b: Plan): number {
+  const done = Number(a.state === 'DONE') - Number(b.state === 'DONE')
+  if (done !== 0) {
+    return done
+  }
+  if (a.finalDueDate !== b.finalDueDate) {
+    if (a.finalDueDate === null) {
+      return 1
+    }
+    if (b.finalDueDate === null) {
+      return -1
+    }
+    return a.finalDueDate < b.finalDueDate ? -1 : 1
+  }
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+}
+
+export function listPlans(db: Db, areaId: number | null): { items: Plan[] } {
+  const subs = subtasksByParent(db)
+  const day = today()
+  return {
+    items: [...stepsByPlanName(db, areaId).values()]
+      .filter((steps) => steps.length >= MIN_STEPS)
+      .map((steps) => toPlan(steps, subs, day))
+      .sort(planOrder),
+  }
+}
+
+/** 計画のステップを番号順にたどり、期限のないサブタスクへ、そのステップの期間の中で期限を割り振る */
+export function scheduleSubtasks(db: Db, body: unknown, dryRun: boolean): SubtaskSchedule {
+  const r = new BodyReader(body)
+  const rawName = r.string('name')
+  if (rawName === null || rawName.trim() === '') {
+    r.addError('name', '計画名は必須です')
+  }
+  r.check()
+  const name = rawName!.trim()
+  const stepTasks = stepsByPlanName(db, null).get(name) ?? []
+  if (stepTasks.length < MIN_STEPS) {
+    throw notFound('計画が見つかりません')
+  }
+  const subs = subtasksByParent(db)
+  const day = today()
+  const now = nowIso()
+  const items: SubtaskSchedule['subtasks'] = []
+  let previousDue: string | null = null
+  for (const stepTask of sortedByNumber(stepTasks)) {
+    const step = stepTask.task
+    const targets = unscheduledSubtasks(step, subs.get(step.id) ?? [])
+    const dates =
+      targets.length === 0
+        ? []
+        : spread(
+            windowStart(previousDue, day),
+            step.dueDate!,
+            targets.map((t) => t.estimateMinutes),
+          )
+    targets.forEach((sub, i) => {
+      items.push({ id: sub.id, title: sub.title, stepId: step.id, dueDate: dates[i] })
+      if (!dryRun) {
+        sub.dueDate = dates[i]
+        sub.dueTime = null
+        sub.updatedAt = now
+      }
+    })
+    if (isDone(step)) {
+      previousDue = null
+    } else if (step.dueDate !== null) {
+      previousDue = step.dueDate
+    }
+  }
+  return { count: items.length, subtasks: items }
+}

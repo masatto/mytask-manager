@@ -1,6 +1,7 @@
 import { useRef, useState, type ChangeEvent } from 'react'
 import { exportBackup } from '../../api/backup.ts'
 import { formatDateTime } from '../../lib/date.ts'
+import { IS_STANDALONE } from '../../standalone/mode.ts'
 import { useToast } from '../../toast/useToast.ts'
 import styles from './settings.module.css'
 
@@ -31,7 +32,31 @@ function download(blob: Blob, filename: string) {
   document.body.append(a)
   a.click()
   a.remove()
-  URL.revokeObjectURL(url)
+  // Safari は、クリックの直後に URL を無効にするとダウンロードが止まることがあるので、少し待ってから消す
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
+}
+
+/**
+ * ファイルを保存する。iPad 版では共有メニューを出し、「"ファイル"に保存」や AirDrop（PC へ送る）を選べるようにする。
+ * 共有メニューが使えないブラウザではダウンロードする。保存をやめたら false
+ */
+async function saveFile(blob: Blob, filename: string): Promise<boolean> {
+  if (IS_STANDALONE) {
+    const file = new File([blob], filename, { type: 'application/json' })
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] })
+        return true
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') {
+          return false
+        }
+        // 共有できなかったときはダウンロードにする
+      }
+    }
+  }
+  download(blob, filename)
+  return true
 }
 
 type ManualBackupSectionProps = {
@@ -53,7 +78,9 @@ export function ManualBackupSection({ onFileSelected, checking, importing, impor
     setExporting(true)
     try {
       const { blob, filename } = await exportBackup()
-      download(blob, filename)
+      if (!(await saveFile(blob, filename))) {
+        return
+      }
       const now = new Date().toISOString()
       saveLastExport(now)
       setLastExport(now)
@@ -79,10 +106,18 @@ export function ManualBackupSection({ onFileSelected, checking, importing, impor
       <h2 id="backup-heading" className={styles.heading}>
         手動バックアップ
       </h2>
-      <p className={styles.description}>
-        好きなときに、タスクと繰り返しルールを JSON ファイルに保存できます（ブラウザのダウンロード先に保存されます）。
-        保存したファイルを取り込むと、その時点の状態に戻せます。
-      </p>
+      {IS_STANDALONE ? (
+        <p className={styles.description}>
+          好きなときに、タスクと繰り返しルールを JSON ファイルに保存できます（共有メニューで「"ファイル"に保存」や AirDrop
+          を選べます）。保存したファイルを取り込むと、その時点の状態に戻せます。PC 版のデータを移すときは、PC
+          版でエクスポートしたファイルをここで取り込みます（逆も同じ形式です）。
+        </p>
+      ) : (
+        <p className={styles.description}>
+          好きなときに、タスクと繰り返しルールを JSON ファイルに保存できます（ブラウザのダウンロード先に保存されます）。
+          保存したファイルを取り込むと、その時点の状態に戻せます。
+        </p>
+      )}
 
       <div className={styles.row}>
         <button type="button" className={styles.button} onClick={handleExport} disabled={exporting}>

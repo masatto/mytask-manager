@@ -1,0 +1,58 @@
+# iPad 版（サーバーなし）を GitHub Pages に公開する。
+# main に画面（frontend/）の変更が入ると、テストしてからビルドし、https://<ユーザー名>.github.io/<リポジトリ名>/ に置く。
+# 初回だけ、リポジトリの Settings → Pages → Build and deployment の Source を「GitHub Actions」にしておくこと。
+name: Deploy iPad version
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/deploy-ipad.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      # 日付・時刻を扱うテストは日本時間で書いている
+      TZ: Asia/Tokyo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      # GitHub Pages のプロジェクトサイトは /<リポジトリ名>/ の下に置かれる。設定画面には、どのコミットの版かを出す
+      - run: ORBIT_VERSION="iPad 版 ${GITHUB_SHA::7}" npm run build:ipad
+        env:
+          ORBIT_BASE: /${{ github.event.repository.name }}/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend/dist-ipad
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

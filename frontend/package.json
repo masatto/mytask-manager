@@ -5,12 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:ipad": "vite --mode standalone",
     "build": "tsc -b && vite build",
+    "build:ipad": "tsc -b && vite build --mode standalone",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "e2e:ipad": "playwright test -c playwright.standalone.config.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.9.1",

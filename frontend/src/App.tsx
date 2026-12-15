@@ -12,7 +12,8 @@ const queryClient = new QueryClient({
     },
   },
 })
-const router = createBrowserRouter(routes)
+// iPad 版は GitHub Pages のサブパス（/mytask-manager/）に置くので、その下で画面を切り替える
+const router = createBrowserRouter(routes, { basename: import.meta.env.BASE_URL.replace(/\/$/, '') || '/' })
 
 export function App() {
   return (

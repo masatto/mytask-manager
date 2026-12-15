@@ -1,12 +1,13 @@
 import { expect, test } from '@playwright/test'
-import { unique } from './helpers.ts'
+import { callApi, unique } from './helpers.ts'
 
 test('AIが出したJSONを貼り付けて確認し、登録すると一覧に出る。同じ計画をもう一度取り込んでも二重にならない', async ({
   page,
 }) => {
   const areaName = unique('学習').slice(0, 20)
-  const created = await page.request.post('/api/areas', { data: { name: areaName, color: 'orange' } })
-  expect(created.ok()).toBeTruthy()
+  await page.goto('/today')
+  const created = await callApi(page, 'POST', '/areas', { name: areaName, color: 'orange' })
+  expect(created.ok).toBeTruthy()
 
   const step1 = unique('計画E2E Step1: 準備')
   const step2 = unique('計画E2E Step2: 実装')

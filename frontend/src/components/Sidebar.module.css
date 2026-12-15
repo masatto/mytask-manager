@@ -3,6 +3,8 @@
   position: sticky;
   top: 0;
   height: 100vh;
+  /* iPad の Safari ではアドレスバーの分だけ 100vh が画面より高くなるので、見えている高さに合わせる */
+  height: 100dvh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -100,4 +102,29 @@
   color: var(--color-text-sub);
   font-size: 11px;
   font-weight: 400;
+}
+
+/* タッチ操作：指で押しやすいよう、メニューの項目を大きくする。キーボードショートカットの案内は出さない */
+@media (pointer: coarse) {
+  .link {
+    padding: 11px 12px;
+    font-size: 15px;
+  }
+}
+
+@media (hover: none) {
+  .link:hover {
+    background: none;
+    color: var(--color-text-sub);
+  }
+
+  .active,
+  .active:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .shortcuts {
+    display: none;
+  }
 }
