@@ -5,6 +5,7 @@ import java.time.LocalTime;
 import java.util.List;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.masatto.mytask.rule.dto.PatternDto;
 import com.masatto.mytask.task.Priority;
 
 /**
@@ -12,8 +13,11 @@ import com.masatto.mytask.task.Priority;
  *
  * @param created 登録した（dryRun では登録する）親タスクの数
  * @param skipped 同じタイトルの親タスクがあるため飛ばした数
+ * @param rulesCreated 登録した（dryRun では登録する）繰り返しルールの数
+ * @param rulesSkipped 同じタイトルのルールがあるため飛ばした数
  */
-public record PlanImportResponse(int created, int skipped, List<Row> tasks) {
+public record PlanImportResponse(int created, int skipped, List<Row> tasks, int rulesCreated, int rulesSkipped,
+        List<RuleRow> rules) {
 
     public enum Action {
         CREATE, SKIP_DUPLICATE
@@ -33,5 +37,27 @@ public record PlanImportResponse(int created, int skipped, List<Row> tasks) {
 
     /** @param scheduled 期限を自動で割り振ったか（AI の JSON に期限が無かったもの） */
     public record SubRow(String title, boolean done, Integer estimateMinutes, LocalDate dueDate, boolean scheduled) {
+    }
+
+    /**
+     * 繰り返しルール1件。
+     *
+     * @param nextDates 今日以降の発生日（最大3件。手動のルールは空）
+     */
+    public record RuleRow(
+            Action action,
+            Long id,
+            String title,
+            PatternDto pattern,
+            LocalDate startDate,
+            LocalDate endDate,
+            @JsonFormat(pattern = "HH:mm") LocalTime dueTime,
+            Priority priority,
+            Integer estimateMinutes,
+            List<RuleSubRow> subtasks,
+            List<LocalDate> nextDates) {
+    }
+
+    public record RuleSubRow(String title, Integer estimateMinutes) {
     }
 }

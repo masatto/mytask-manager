@@ -21,16 +21,52 @@ const subtaskSchema = z.object({
     .nullish(),
 })
 
-const planSchema = z.object({
-  area: z.string().nullish(),
-  tasks: z
-    .array(subtaskSchema.extend({ subtasks: z.array(subtaskSchema).nullish() }), {
-      error: 'tasks（タスクの一覧）がありません',
-    })
-    .min(1, 'tasks にタスクが1件もありません'),
+const estimateMinutes = z
+  .number({ error: 'estimateMinutes（目安時間）は分の数値にしてください' })
+  .int('estimateMinutes（目安時間）は分の整数にしてください')
+  .nullish()
+
+/** 繰り返しルール（api-design 9.2）。種類や曜日の値が正しいかはサーバーで確かめる */
+const ruleSchema = z.object({
+  title: z.string({ error: 'title（タイトル）がありません' }),
+  memo: optionalText,
+  priority: optionalText,
+  dueTime: optionalText,
+  pattern: z.object(
+    {
+      type: z.string({ error: 'type（繰り返しの種類）がありません' }),
+      daysOfWeek: z.array(z.string({ error: 'daysOfWeek（曜日）は文字列の一覧にしてください' })).nullish(),
+      dayOfMonth: z.number({ error: 'dayOfMonth（日付）は数値にしてください' }).int('dayOfMonth（日付）は整数にしてください').nullish(),
+    },
+    { error: 'pattern（繰り返しの決まり）がありません' },
+  ),
+  startDate: optionalText,
+  endDate: optionalText,
+  estimateMinutes,
+  subtasks: z
+    .array(z.object({ title: z.string({ error: 'title（タイトル）がありません' }), priority: optionalText, estimateMinutes }))
+    .nullish(),
 })
 
-export type ParsedPlan = { areaName: string | null; tasks: PlanImportRequest['tasks'] }
+const planSchema = z
+  .object({
+    area: z.string().nullish(),
+    tasks: z
+      .array(subtaskSchema.extend({ subtasks: z.array(subtaskSchema).nullish() }), {
+        error: 'tasks（タスクの一覧）は配列にしてください',
+      })
+      .nullish(),
+    rules: z.array(ruleSchema, { error: 'rules（繰り返しの一覧）は配列にしてください' }).nullish(),
+  })
+  .refine((plan) => (plan.tasks?.length ?? 0) + (plan.rules?.length ?? 0) > 0, {
+    message: 'tasks にも rules にも1件もありません',
+  })
+
+export type ParsedPlan = {
+  areaName: string | null
+  tasks: PlanImportRequest['tasks']
+  rules: PlanImportRequest['rules']
+}
 
 export type PlanTextResult = { ok: true; plan: ParsedPlan } | { ok: false; errors: string[] }
 
@@ -54,7 +90,8 @@ export function readPlanText(text: string): PlanTextResult {
   if (!result.success) {
     return { ok: false, errors: result.error.issues.map((issue) => `${formatPath(issue.path)}${issue.message}`) }
   }
-  return { ok: true, plan: { areaName: result.data.area ?? null, tasks: result.data.tasks } }
+  const { area, tasks, rules } = result.data
+  return { ok: true, plan: { areaName: area ?? null, tasks: tasks ?? [], rules: rules ?? [] } }
 }
 
 /** ["tasks", 0, "subtasks", 1, "title"] → "tasks[0].subtasks[1].title：" */

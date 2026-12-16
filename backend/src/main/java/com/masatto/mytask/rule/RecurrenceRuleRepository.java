@@ -12,6 +12,9 @@ public interface RecurrenceRuleRepository extends JpaRepository<RecurrenceRule, 
 
     List<RecurrenceRule> findByActiveTrue();
 
+    /** 計画の取り込みで、同じタイトルのルールを二重に作らないために使う */
+    boolean existsByTitle(String title);
+
     long countByAreaId(Long areaId);
 
     /** エリアを消すときに、そのエリアのルールを別のエリア（null なら未分類）に移す */

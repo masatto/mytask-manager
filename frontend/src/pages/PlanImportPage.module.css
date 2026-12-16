@@ -236,3 +236,10 @@
   color: var(--color-text-sub);
   font-size: 12px;
 }
+
+/* 確認画面の「繰り返し」の見出し（タスクの一覧の下） */
+.subheading {
+  margin: 20px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+}

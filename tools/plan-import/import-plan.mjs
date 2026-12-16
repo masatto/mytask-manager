@@ -23,8 +23,11 @@ const isEstimate = (v) => Number.isInteger(v) && v >= 1 && v <= 9999
 
 function validate(plan) {
   const errors = []
-  if (!plan || !Array.isArray(plan.tasks) || plan.tasks.length === 0) {
-    return ['tasks に1件以上のタスクが必要です']
+  if (!plan || (plan.tasks != null && !Array.isArray(plan.tasks)) || (plan.rules != null && !Array.isArray(plan.rules))) {
+    return ['tasks と rules は配列で指定します']
+  }
+  if ((plan.tasks ?? []).length + (plan.rules ?? []).length === 0) {
+    return ['tasks か rules に1件以上必要です']
   }
   const check = (t, where) => {
     if (typeof t.title !== 'string' || t.title.trim() === '') errors.push(`${where}: title がありません`)
@@ -36,7 +39,7 @@ function validate(plan) {
     if (t.priority != null && !PRIORITIES.includes(t.priority)) errors.push(`${where}: priority は ${PRIORITIES.join(' / ')} のどれかです`)
     if (t.estimateMinutes != null && !isEstimate(t.estimateMinutes)) errors.push(`${where}: estimateMinutes は 1〜9999 の整数（分）で指定します`)
   }
-  plan.tasks.forEach((t, i) => {
+  ;(plan.tasks ?? []).forEach((t, i) => {
     const where = `tasks[${i}]`
     check(t, where)
     if (t.subtasks != null && !Array.isArray(t.subtasks)) errors.push(`${where}: subtasks は配列で指定します`)
@@ -45,8 +48,24 @@ function validate(plan) {
       if (s.subtasks != null) errors.push(`${where}.subtasks[${j}]: サブタスクの下にはタスクを作れません`)
     }
   })
+  // 繰り返しの種類・曜日・日付などの細かい決まりは Orbit が確かめる（誤りは項目ごとに返る）
+  ;(plan.rules ?? []).forEach((r, i) => {
+    const where = `rules[${i}]`
+    if (typeof r.title !== 'string' || r.title.trim() === '') errors.push(`${where}: title がありません`)
+    if (r.pattern == null || typeof r.pattern.type !== 'string') errors.push(`${where}: pattern.type がありません`)
+    if (r.subtasks != null && !Array.isArray(r.subtasks)) errors.push(`${where}: subtasks は配列で指定します`)
+  })
   return errors
 }
+
+const PATTERN_LABELS = { DAILY: '毎日', WEEKLY: '毎週', MONTHLY: '毎月', MANUAL: '手動' }
+const WEEKDAY_LABELS = { MON: '月', TUE: '火', WED: '水', THU: '木', FRI: '金', SAT: '土', SUN: '日' }
+const describe = (p) =>
+  p.type === 'WEEKLY'
+    ? `毎週 ${p.daysOfWeek.map((d) => WEEKDAY_LABELS[d]).join('・')}`
+    : p.type === 'MONTHLY'
+      ? `毎月 ${p.dayOfMonth === -1 ? '末日' : `${p.dayOfMonth}日`}`
+      : PATTERN_LABELS[p.type]
 
 async function call(method, path, body) {
   const res = await fetch(BASE + path, {
@@ -87,10 +106,11 @@ try {
 
 console.log(`${dryRun ? '[確認のみ] ' : ''}登録先: ${BASE}  エリア: ${areaName}`)
 // 登録は画面の取り込みと同じ API で行う（入力チェック・同じタイトルの飛ばし・サブタスクの期限の割り振り・1トランザクション）
-const tasks = plan.tasks.map(({ subtasks, ...t }) => ({ ...t, subtasks: subtasks ?? [] }))
+const tasks = (plan.tasks ?? []).map(({ subtasks, ...t }) => ({ ...t, subtasks: subtasks ?? [] }))
+const rules = plan.rules ?? []
 let result
 try {
-  result = await call('POST', `/plan-import?dryRun=${dryRun}`, { areaId, scheduleSubtasks: !noSchedule, tasks })
+  result = await call('POST', `/plan-import?dryRun=${dryRun}`, { areaId, scheduleSubtasks: !noSchedule, tasks, rules })
 } catch (e) {
   console.error(`登録できませんでした。
 ${e.message}`)
@@ -108,4 +128,16 @@ for (const row of result.tasks) {
     console.log(`      - ${sub.done || row.done ? '[完了] ' : ''}${sub.title}${due}`)
   }
 }
-console.log(`${dryRun ? '登録予定' : '登録'} ${result.created}件、飛ばした ${result.skipped}件`)
+for (const row of result.rules) {
+  const period = row.pattern.type === 'MANUAL' ? '' : `・${row.startDate}〜${row.endDate ?? ''}`
+  const label = `[繰り返し] ${row.title}（${describe(row.pattern)}${row.dueTime ? ' ' + row.dueTime : ''}${period}）`
+  if (row.action === 'SKIP_DUPLICATE') {
+    console.log(`  飛ばす  ${label} … 同じタイトルの繰り返しが既にあります`)
+    continue
+  }
+  console.log(`  ${dryRun ? '登録する' : `登録した #${row.id}`} ${label}`)
+  if (row.nextDates.length > 0) {
+    console.log(`      次の予定: ${row.nextDates.join(', ')}`)
+  }
+}
+console.log(`${dryRun ? '登録予定' : '登録'} タスク ${result.created}件・繰り返し ${result.rulesCreated}件、飛ばした ${result.skipped + result.rulesSkipped}件`)

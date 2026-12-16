@@ -31,6 +31,9 @@ const PLAN_TEXT = `分割結果です。
 const PREVIEW = {
   created: 1,
   skipped: 1,
+  rulesCreated: 0,
+  rulesSkipped: 0,
+  rules: [],
   tasks: [
     {
       action: 'CREATE',
@@ -178,6 +181,92 @@ describe('S6 計画の取り込み', () => {
 
     await screen.findByRole('list', { name: '登録する内容' })
     expect(requests.find((r) => r.path === '/plan-import?dryRun=true')?.body).toMatchObject({ scheduleSubtasks: false })
+  })
+
+  test('繰り返しも一緒に確認して登録できる', async () => {
+    const ruleRow = {
+      action: 'CREATE',
+      id: null,
+      title: '週次報告',
+      pattern: { type: 'WEEKLY', daysOfWeek: ['MON', 'FRI'], dayOfMonth: null },
+      startDate: '2026-10-14',
+      endDate: '2026-11-30',
+      dueTime: '17:00',
+      priority: 'HIGH',
+      estimateMinutes: 30,
+      subtasks: [
+        { title: '数字を集める', estimateMinutes: 20 },
+        { title: '送る', estimateMinutes: null },
+      ],
+      nextDates: ['2026-10-16', '2026-10-19', '2026-10-23'],
+    }
+    const manualRow = {
+      ...ruleRow,
+      action: 'SKIP_DUPLICATE',
+      title: '棚卸し',
+      pattern: { type: 'MANUAL', daysOfWeek: null, dayOfMonth: null },
+      endDate: null,
+      dueTime: null,
+      priority: 'MEDIUM',
+      estimateMinutes: null,
+      subtasks: [],
+      nextDates: [],
+    }
+    const preview = { ...PREVIEW, rulesCreated: 1, rulesSkipped: 1, rules: [ruleRow, manualRow] }
+    const { requests } = installFakeApi({
+      'GET /tasks/counts': () => EMPTY_COUNTS,
+      'GET /areas': () => AREAS,
+      'POST /plan-import?dryRun=true': () => ({ status: 200, body: preview }),
+      'POST /plan-import?dryRun=false': () => ({ status: 200, body: preview }),
+    })
+    renderApp('/plan')
+    const user = userEvent.setup()
+
+    const rules = [
+      { title: '週次報告', pattern: { type: 'WEEKLY', daysOfWeek: ['FRI', 'MON'] }, dueTime: '17:00' },
+      { title: '棚卸し', pattern: { type: 'MANUAL' } },
+    ]
+    const text = PLAN_TEXT.replace('"subtasks": [] }\n  ]', `"subtasks": [] }\n  ],\n  "rules": ${JSON.stringify(rules)}`)
+    await user.click(await screen.findByLabelText(/コードブロックの前後/))
+    await user.paste(text)
+    await user.click(screen.getByRole('button', { name: '内容を確認' }))
+
+    const list = await screen.findByRole('list', { name: '登録する繰り返し' })
+    const items = within(list).getAllByRole('listitem').filter((li) => li.parentElement === list)
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent('登録週次報告')
+    expect(items[0]).toHaveTextContent('毎週 月・金 17:00 ・ 10/14(水)〜11/30(月) ・ 目安 30m ・ 優先度 高')
+    expect(items[0]).toHaveTextContent('次の予定：10/16(金)、10/19(月)、10/23(金)')
+    expect(items[0]).toHaveTextContent('サブタスクのひな形 2件')
+    // 手動のルールには期間も次の予定もない
+    expect(items[1]).toHaveTextContent('飛ばす棚卸し')
+    expect(items[1]).toHaveTextContent('手動 ・ 同じタイトルの繰り返しがあります')
+    expect(items[1]).not.toHaveTextContent('次の予定')
+    expect(requests.find((r) => r.path === '/plan-import?dryRun=true')?.body).toMatchObject({ rules })
+
+    await user.click(screen.getByRole('button', { name: 'タスク1件・繰り返し1件を登録' }))
+    expect(
+      await screen.findByText('タスク1件・繰り返し1件を登録しました（同じタイトルの2件は飛ばしました）'),
+    ).toBeInTheDocument()
+    expect(requests.find((r) => r.path === '/plan-import?dryRun=false')?.body).toMatchObject({ rules })
+  })
+
+  test('繰り返しだけの JSON も読み、形の誤りは項目ごとに出す', () => {
+    expect(readPlanText('{"rules":[{"title":"日報","pattern":{"type":"DAILY"}}]}')).toEqual({
+      ok: true,
+      plan: { areaName: null, tasks: [], rules: [{ title: '日報', pattern: { type: 'DAILY' } }] },
+    })
+    expect(readPlanText('{"tasks":[],"rules":[]}')).toEqual({
+      ok: false,
+      errors: ['tasks にも rules にも1件もありません'],
+    })
+    expect(readPlanText('{"rules":[{"title":"日報"},{"title":"週報","pattern":{"type":"WEEKLY","daysOfWeek":"FRI"}}]}')).toEqual({
+      ok: false,
+      errors: [
+        expect.stringMatching(/^rules\[0\]\.pattern：pattern（繰り返しの決まり）がありません/),
+        expect.stringMatching(/^rules\[1\]\.pattern\.daysOfWeek：/),
+      ],
+    })
   })
 
   test('プロンプトに今あるエリアを入れてコピーできる', async () => {

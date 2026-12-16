@@ -139,6 +139,9 @@ describe('目安時間：計画の取り込み', () => {
         body: {
           created: 1,
           skipped: 0,
+          rulesCreated: 0,
+          rulesSkipped: 0,
+          rules: [],
           tasks: [
             {
               action: 'CREATE',

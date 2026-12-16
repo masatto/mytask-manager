@@ -1,12 +1,13 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useId, useState } from 'react'
 import { ApiRequestError } from '../api/client.ts'
-import { importPlan, type PlanImportResult, type PlanImportRow } from '../api/planImport.ts'
+import { importPlan, type PlanImportResult, type PlanImportRow, type PlanImportRuleRow } from '../api/planImport.ts'
 import { useAreas } from '../areas/useAreas.ts'
 import { PageTitle } from '../components/PageTitle.tsx'
 import { formatDate, todayKey } from '../lib/date.ts'
 import { estimateOverrun, formatEstimate, sumEstimates } from '../lib/estimate.ts'
 import { buildPlanPrompt } from '../lib/planPrompt.ts'
+import { describePattern } from '../lib/recurrence.ts'
 import { readPlanText, type ParsedPlan } from '../lib/planText.ts'
 import { useToast } from '../toast/useToast.ts'
 import { PAGE_TITLES } from '../views.ts'
@@ -14,6 +15,14 @@ import styles from './PlanImportPage.module.css'
 
 /** 確認（dryRun）が済んだ計画。preview は登録する内容と飛ばす内容 */
 type Checked = { plan: ParsedPlan; preview: PlanImportResult }
+
+/** 件数の表示。繰り返しが無ければ「2件」、あれば「タスク2件・繰り返し1件」 */
+function countLabel(tasks: number, rules: number): string {
+  if (rules === 0) {
+    return `${tasks}件`
+  }
+  return tasks === 0 ? `繰り返し${rules}件` : `タスク${tasks}件・繰り返し${rules}件`
+}
 
 function serverErrors(error: unknown): string[] {
   if (error instanceof ApiRequestError && error.fieldErrors.length > 0) {
@@ -77,7 +86,10 @@ export function PlanImportPage() {
     const resolved = resolveArea(result.plan.areaName)
     setBusy(true)
     try {
-      const preview = await importPlan({ areaId: resolved, scheduleSubtasks, tasks: result.plan.tasks }, true)
+      const preview = await importPlan(
+        { areaId: resolved, scheduleSubtasks, tasks: result.plan.tasks, rules: result.plan.rules },
+        true,
+      )
       setErrors([])
       setAreaId(resolved)
       setChecked({ plan: result.plan, preview })
@@ -91,13 +103,18 @@ export function PlanImportPage() {
   const register = async (target: Checked) => {
     setBusy(true)
     try {
-      const result = await importPlan({ areaId, scheduleSubtasks, tasks: target.plan.tasks }, false)
+      const result = await importPlan(
+        { areaId, scheduleSubtasks, tasks: target.plan.tasks, rules: target.plan.rules },
+        false,
+      )
       await queryClient.invalidateQueries()
+      const skipped = result.skipped + result.rulesSkipped
+      const created = countLabel(result.created, result.rulesCreated)
       showToast({
         message:
-          result.skipped > 0
-            ? `${result.created}件を登録しました（同じタイトルの${result.skipped}件は飛ばしました）`
-            : `${result.created}件を登録しました`,
+          skipped > 0
+            ? `${created}を登録しました（同じタイトルの${skipped}件は飛ばしました）`
+            : `${created}を登録しました`,
       })
       setText('')
       setChecked(null)
@@ -153,7 +170,7 @@ export function PlanImportPage() {
           }}
           rows={10}
           spellCheck={false}
-          placeholder='{ "area": "…", "tasks": [ … ] }'
+          placeholder='{ "area": "…", "tasks": [ … ], "rules": [ … ] }'
         />
         <label className={styles.checkRow}>
           <input
@@ -207,23 +224,37 @@ export function PlanImportPage() {
           </div>
           {areaNotice && <p className={styles.notice}>{areaNotice}</p>}
 
-          <ul className={styles.rows} aria-label="登録する内容">
-            {checked.preview.tasks.map((row, i) => (
-              <PlanPreviewItem key={`${i}-${row.title}`} row={row} />
-            ))}
-          </ul>
+          {checked.preview.tasks.length > 0 && (
+            <ul className={styles.rows} aria-label="登録する内容">
+              {checked.preview.tasks.map((row, i) => (
+                <PlanPreviewItem key={`${i}-${row.title}`} row={row} />
+              ))}
+            </ul>
+          )}
+          {checked.preview.rules.length > 0 && (
+            <>
+              <h3 className={styles.subheading}>繰り返し</h3>
+              <ul className={styles.rows} aria-label="登録する繰り返し">
+                {checked.preview.rules.map((row, i) => (
+                  <RulePreviewItem key={`${i}-${row.title}`} row={row} />
+                ))}
+              </ul>
+            </>
+          )}
 
           <div className={styles.row}>
             <button
               type="button"
               className={styles.primary}
               onClick={() => register(checked)}
-              disabled={busy || checked.preview.created === 0}
+              disabled={busy || checked.preview.created + checked.preview.rulesCreated === 0}
             >
-              {checked.preview.created}件を登録
+              {countLabel(checked.preview.created, checked.preview.rulesCreated)}を登録
             </button>
-            {checked.preview.skipped > 0 && (
-              <span className={styles.meta}>同じタイトルの{checked.preview.skipped}件は登録しません</span>
+            {checked.preview.skipped + checked.preview.rulesSkipped > 0 && (
+              <span className={styles.meta}>
+                同じタイトルの{checked.preview.skipped + checked.preview.rulesSkipped}件は登録しません
+              </span>
             )}
           </div>
         </section>
@@ -275,6 +306,52 @@ function PlanPreviewItem({ row }: { row: PlanImportRow }) {
                     {s.scheduled && '（自動）'}
                   </span>
                 )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </li>
+  )
+}
+
+/** 確認画面の繰り返しルール1件：登録か飛ばすか、繰り返しの決まり・期間・次の発生日、サブタスクのひな形 */
+function RulePreviewItem({ row }: { row: PlanImportRuleRow }) {
+  const skip = row.action === 'SKIP_DUPLICATE'
+  const manual = row.pattern.type === 'MANUAL'
+  const period = row.endDate
+    ? `${formatDate(row.startDate)}〜${formatDate(row.endDate)}`
+    : `${formatDate(row.startDate)}から`
+
+  return (
+    <li className={skip ? `${styles.item} ${styles.skip}` : styles.item}>
+      <div className={styles.itemHead}>
+        <span className={skip ? `${styles.badge} ${styles.badgeSkip}` : styles.badge}>{skip ? '飛ばす' : '登録'}</span>
+        <span className={styles.title}>{row.title}</span>
+      </div>
+      <p className={styles.meta}>
+        {describePattern(row.pattern)}
+        {row.dueTime && ` ${row.dueTime}`}
+        {!manual && ` ・ ${period}`}
+        {row.estimateMinutes != null && ` ・ 目安 ${formatEstimate(row.estimateMinutes)}`}
+        {row.priority === 'HIGH' && ' ・ 優先度 高'}
+        {skip && ' ・ 同じタイトルの繰り返しがあります'}
+      </p>
+      {!manual && (
+        <p className={styles.meta}>
+          {row.nextDates.length > 0
+            ? `次の予定：${row.nextDates.map((d) => formatDate(d)).join('、')}`
+            : '期間内に予定がありません'}
+        </p>
+      )}
+      {row.subtasks.length > 0 && (
+        <details className={styles.subtasks}>
+          <summary>サブタスクのひな形 {row.subtasks.length}件</summary>
+          <ul>
+            {row.subtasks.map((s, j) => (
+              <li key={`${j}-${s.title}`}>
+                {s.title}
+                {s.estimateMinutes != null && <span className={styles.subEstimate}>{formatEstimate(s.estimateMinutes)}</span>}
               </li>
             ))}
           </ul>
