@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { PlanImportRequest } from '../api/planImport.ts'
+import { BACKUP_JSON_IN_PLAN, jsonKind } from './jsonKind.ts'
 
 /**
  * AI が出力した作業分割（プロンプトで指定した JSON）を読む。
@@ -85,6 +86,9 @@ export function readPlanText(text: string): PlanTextResult {
     data = JSON.parse(text.slice(start, end + 1))
   } catch {
     return { ok: false, errors: ['JSON として読めません。途中で切れていないか確かめてください'] }
+  }
+  if (jsonKind(data) === 'backup') {
+    return { ok: false, errors: [BACKUP_JSON_IN_PLAN] }
   }
   const result = planSchema.safeParse(data)
   if (!result.success) {

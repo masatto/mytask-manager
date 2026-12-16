@@ -125,6 +125,46 @@ describe('Progress 計画の進み具合', () => {
     expect(requests.find((r) => r.path === '/plans/schedule-subtasks?dryRun=false')?.body).toEqual({ name: '韓国語学習' })
   })
 
+  test('再計画用に、計画の今の状態を AI に渡す文章としてコピーできる', async () => {
+    const step = (id: number, overrides: Partial<Parameters<typeof makeTask>[0]>, subtasks = [] as ReturnType<typeof makeTask>[]) => ({
+      status: 200,
+      body: { ...makeTask({ id, ...overrides }), subtasks },
+    })
+    installFakeApi({
+      'GET /tasks/counts': () => EMPTY_COUNTS,
+      'GET /areas': () => ({
+        status: 200,
+        body: { items: [{ id: 4, name: 'Learning', color: 'green', taskCount: 0, ruleCount: 0 }] },
+      }),
+      'GET /plans': () => ({ status: 200, body: { items: [PLAN] } }),
+      'GET /tasks/11': () => step(11, { title: '韓国語学習 Step1: 教材', status: 'DONE', dueDate: '2026-10-10' }),
+      'GET /tasks/12': () =>
+        step(12, { title: '韓国語学習 Step2: ハングル', status: 'IN_PROGRESS', dueDate: '2026-10-13', estimateMinutes: 150, memo: '終了条件: 読める' }, [
+          makeTask({ id: 21, title: '母音を覚える', status: 'DONE', estimateMinutes: 60 }),
+          makeTask({ id: 22, title: '子音を覚える', dueDate: '2026-10-12', estimateMinutes: 90 }),
+        ]),
+      'GET /tasks/13': () => step(13, { title: '韓国語学習 Step10: 仕上げ', dueDate: '2026-10-27', estimateMinutes: 600 }),
+    })
+    renderApp('/progress')
+    const user = userEvent.setup()
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
+
+    await user.click(await screen.findByRole('button', { name: 'AI に渡す用にコピー' }))
+
+    expect(await screen.findByText(/「韓国語学習」の進み具合をコピーしました/)).toBeInTheDocument()
+    const text = writeText.mock.calls[0]?.[0] ?? ''
+    expect(text).toContain('- 計画名: 韓国語学習')
+    expect(text).toContain('- エリア: Learning')
+    expect(text).toContain('- ステップ: 3件中 1件 完了')
+    expect(text).toContain('- 残りの目安: 690分（全体 930分）')
+    expect(text).toContain('### [完了] 韓国語学習 Step1: 教材（期限 2026-10-10）')
+    expect(text).toContain('### [進行中] 韓国語学習 Step2: ハングル（期限 2026-10-13（期限切れ）、目安 150分）')
+    expect(text).toContain('> 終了条件: 読める')
+    expect(text).toContain('- [完了] 母音を覚える（目安 60分）')
+    expect(text).toContain('- [未着手] 子音を覚える（期限 2026-10-12（期限切れ）、目安 90分）')
+    expect(text).toContain('上のタイトルを一字一句そのまま使う')
+  })
+
   test('計画がなければ、どういうタスクがまとまるのかを案内する', async () => {
     installFakeApi({
       'GET /tasks/counts': () => EMPTY_COUNTS,

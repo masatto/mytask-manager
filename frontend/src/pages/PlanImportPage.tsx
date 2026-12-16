@@ -24,6 +24,35 @@ function countLabel(tasks: number, rules: number): string {
   return tasks === 0 ? `繰り返し${rules}件` : `タスク${tasks}件・繰り返し${rules}件`
 }
 
+/** ボタンとトーストの文言。「2件を登録」「1件を登録・3件を更新」「3件を更新」 */
+function actionLabel(result: PlanImportResult): string {
+  const register = `${countLabel(result.created, result.rulesCreated)}を登録`
+  if (result.updated === 0) {
+    return register
+  }
+  const update = `${result.updated}件を更新`
+  return result.created + result.rulesCreated === 0 ? update : `${register}・${update}`
+}
+
+/** 登録・更新する親タスクの目安の合計（親に無ければサブタスクの合計）と、最後の期限 */
+function planTotals(rows: PlanImportRow[]): { minutes: number | null; lastDue: string | null } {
+  let minutes: number | null = null
+  let lastDue: string | null = null
+  for (const row of rows) {
+    if (row.action === 'SKIP_DUPLICATE') {
+      continue
+    }
+    const estimate = row.estimateMinutes ?? sumEstimates(row.subtasks)
+    if (estimate !== null) {
+      minutes = (minutes ?? 0) + estimate
+    }
+    if (row.dueDate !== null && (lastDue === null || row.dueDate > lastDue)) {
+      lastDue = row.dueDate
+    }
+  }
+  return { minutes, lastDue }
+}
+
 function serverErrors(error: unknown): string[] {
   if (error instanceof ApiRequestError && error.fieldErrors.length > 0) {
     return error.fieldErrors.map((e) => `${e.field}：${e.message}`)
@@ -48,6 +77,8 @@ export function PlanImportPage() {
   const [areaNotice, setAreaNotice] = useState<string | null>(null)
   // サブタスクに期限が無いと、遅れても親の期限まで気づけないので、既定で割り振る
   const [scheduleSubtasks, setScheduleSubtasks] = useState(true)
+  // 再計画のとき：同じタイトルの未完了の親タスクを、飛ばさずに更新する（既定は飛ばす）
+  const [updateExisting, setUpdateExisting] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const prompt = buildPlanPrompt({ areaNames: areas.map((a) => a.name), today: todayKey() })
@@ -87,7 +118,7 @@ export function PlanImportPage() {
     setBusy(true)
     try {
       const preview = await importPlan(
-        { areaId: resolved, scheduleSubtasks, tasks: result.plan.tasks, rules: result.plan.rules },
+        { areaId: resolved, scheduleSubtasks, updateExisting, tasks: result.plan.tasks, rules: result.plan.rules },
         true,
       )
       setErrors([])
@@ -104,17 +135,16 @@ export function PlanImportPage() {
     setBusy(true)
     try {
       const result = await importPlan(
-        { areaId, scheduleSubtasks, tasks: target.plan.tasks, rules: target.plan.rules },
+        { areaId, scheduleSubtasks, updateExisting, tasks: target.plan.tasks, rules: target.plan.rules },
         false,
       )
       await queryClient.invalidateQueries()
       const skipped = result.skipped + result.rulesSkipped
-      const created = countLabel(result.created, result.rulesCreated)
       showToast({
         message:
           skipped > 0
-            ? `${created}を登録しました（同じタイトルの${skipped}件は飛ばしました）`
-            : `${created}を登録しました`,
+            ? `${actionLabel(result)}しました（同じタイトルの${skipped}件は飛ばしました）`
+            : `${actionLabel(result)}しました`,
       })
       setText('')
       setChecked(null)
@@ -130,7 +160,7 @@ export function PlanImportPage() {
     <section>
       <PageTitle {...PAGE_TITLES.plan} showArea={false} />
       <p className={styles.lead}>
-        チャットAI（ChatGPT など）に作業を分割してもらい、その結果をまとめてタスクに登録します。
+        チャットAI（ChatGPT など）と相談して計画を作り、その結果をまとめてタスクに登録します。
       </p>
 
       <section className={styles.card} aria-labelledby="plan-prompt-heading">
@@ -138,8 +168,9 @@ export function PlanImportPage() {
           1. プロンプトをAIに渡す
         </h2>
         <p className={styles.description}>
-          コピーしてチャットAIに貼り付け、続けて「何をするか」「1日に使える時間」などを伝えます。
-          AI が分割結果を表で見せるので、よければ「OK」と返すと JSON が出てきます。
+          コピーしてチャットAIに貼り付けると、目標・今のレベル・使える時間・教材などを少しずつ聞いてきます。
+          AI が計画を表で見せるので、よければ「OK」と返すと JSON が出てきます。
+          見直すときは、Progress の「AI に渡す用にコピー」も一緒に貼ります。
         </p>
         <div className={styles.row}>
           <button type="button" className={styles.button} onClick={copyPrompt}>
@@ -184,6 +215,21 @@ export function PlanImportPage() {
           期限のないサブタスクにも期限を割り振る
           <span className={styles.hint}>（前のステップの期限の翌日〜親の期限に、目安時間の割合で並べます）</span>
         </label>
+        <label className={styles.checkRow}>
+          <input
+            type="checkbox"
+            checked={updateExisting}
+            onChange={(e) => {
+              setUpdateExisting(e.target.checked)
+              setChecked(null)
+            }}
+          />
+          同じタイトルの未完了タスクは更新する（再計画のとき）
+          <span className={styles.hint}>
+            （JSON に書かれた期限・目安などに変え、足りないサブタスクを足します。完了済みのタスクと、JSON
+            に無いサブタスクはそのままです）
+          </span>
+        </label>
         <div className={styles.row}>
           <button type="button" className={styles.button} onClick={check} disabled={busy || text.trim() === ''}>
             内容を確認
@@ -225,11 +271,14 @@ export function PlanImportPage() {
           {areaNotice && <p className={styles.notice}>{areaNotice}</p>}
 
           {checked.preview.tasks.length > 0 && (
-            <ul className={styles.rows} aria-label="登録する内容">
-              {checked.preview.tasks.map((row, i) => (
-                <PlanPreviewItem key={`${i}-${row.title}`} row={row} />
-              ))}
-            </ul>
+            <>
+              <PlanTotals rows={checked.preview.tasks} />
+              <ul className={styles.rows} aria-label="登録する内容">
+                {checked.preview.tasks.map((row, i) => (
+                  <PlanPreviewItem key={`${i}-${row.title}`} row={row} updateExisting={updateExisting} />
+                ))}
+              </ul>
+            </>
           )}
           {checked.preview.rules.length > 0 && (
             <>
@@ -247,9 +296,11 @@ export function PlanImportPage() {
               type="button"
               className={styles.primary}
               onClick={() => register(checked)}
-              disabled={busy || checked.preview.created + checked.preview.rulesCreated === 0}
+              disabled={
+                busy || checked.preview.created + checked.preview.rulesCreated + checked.preview.updated === 0
+              }
             >
-              {countLabel(checked.preview.created, checked.preview.rulesCreated)}を登録
+              {actionLabel(checked.preview)}
             </button>
             {checked.preview.skipped + checked.preview.rulesSkipped > 0 && (
               <span className={styles.meta}>
@@ -263,9 +314,40 @@ export function PlanImportPage() {
   )
 }
 
-/** 確認画面の親タスク1件：登録か飛ばすか、期限・目安・優先度、サブタスク（開くと一覧） */
-function PlanPreviewItem({ row }: { row: PlanImportRow }) {
+/** 確認画面の先頭に出す合計。AI が出した見積もりと期限が、思っていたものと合っているかを確かめる */
+function PlanTotals({ rows }: { rows: PlanImportRow[] }) {
+  const { minutes, lastDue } = planTotals(rows)
+  if (minutes === null && lastDue === null) {
+    return null
+  }
+  return (
+    <p className={styles.totals}>
+      {minutes !== null && `目安の合計 ${formatEstimate(minutes)}`}
+      {minutes !== null && lastDue !== null && ' ・ '}
+      {lastDue !== null && `最後の期限 ${formatDate(lastDue)}`}
+      <span className={styles.hint}>（登録・更新するタスク）</span>
+    </p>
+  )
+}
+
+const BADGES: Record<PlanImportRow['action'], { label: string; className: string }> = {
+  CREATE: { label: '登録', className: styles.badge },
+  UPDATE: { label: '更新', className: `${styles.badge} ${styles.badgeUpdate}` },
+  SKIP_DUPLICATE: { label: '飛ばす', className: `${styles.badge} ${styles.badgeSkip}` },
+}
+
+/** 更新する親のサブタスクに付ける印 */
+const SUB_NOTES: Record<PlanImportRow['subtasks'][number]['action'], string> = {
+  CREATE: '（追加）',
+  UPDATE: '',
+  KEEP: '（完了済み・そのまま）',
+}
+
+/** 確認画面の親タスク1件：登録・更新・飛ばすのどれか、期限・目安・優先度、サブタスク（開くと一覧） */
+function PlanPreviewItem({ row, updateExisting }: { row: PlanImportRow; updateExisting: boolean }) {
   const skip = row.action === 'SKIP_DUPLICATE'
+  const update = row.action === 'UPDATE'
+  const badge = BADGES[row.action]
   const doneCount = row.subtasks.filter((s) => s.done).length
   const subtaskEstimate = sumEstimates(row.subtasks)
   const estimateOver = estimateOverrun(row.estimateMinutes, subtaskEstimate)
@@ -273,7 +355,7 @@ function PlanPreviewItem({ row }: { row: PlanImportRow }) {
   return (
     <li className={skip ? `${styles.item} ${styles.skip}` : styles.item}>
       <div className={styles.itemHead}>
-        <span className={skip ? `${styles.badge} ${styles.badgeSkip}` : styles.badge}>{skip ? '飛ばす' : '登録'}</span>
+        <span className={badge.className}>{badge.label}</span>
         <span className={styles.title}>{row.title}</span>
       </div>
       <p className={styles.meta}>
@@ -281,7 +363,9 @@ function PlanPreviewItem({ row }: { row: PlanImportRow }) {
         {row.estimateMinutes != null && ` ・ 目安 ${formatEstimate(row.estimateMinutes)}`}
         {row.priority === 'HIGH' && ' ・ 優先度 高'}
         {row.done && ' ・ 完了'}
-        {skip && ' ・ 同じタイトルのタスクがあります'}
+        {update && ' ・ 登録済みのタスクを更新します'}
+        {skip &&
+          (updateExisting ? ' ・ 同じタイトルのタスクが完了済みです' : ' ・ 同じタイトルのタスクがあります')}
       </p>
       {estimateOver !== null && (
         <p className={styles.notice}>
@@ -299,6 +383,7 @@ function PlanPreviewItem({ row }: { row: PlanImportRow }) {
             {row.subtasks.map((s, j) => (
               <li key={`${j}-${s.title}`} className={s.done || row.done ? styles.subDone : undefined}>
                 {s.title}
+                {update && SUB_NOTES[s.action] && <span className={styles.subEstimate}>{SUB_NOTES[s.action]}</span>}
                 {s.estimateMinutes != null && <span className={styles.subEstimate}>{formatEstimate(s.estimateMinutes)}</span>}
                 {s.dueDate && (
                   <span className={styles.subEstimate}>

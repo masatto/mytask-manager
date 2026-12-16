@@ -15,10 +15,12 @@ import jakarta.validation.constraints.Size;
  *
  * @param scheduleSubtasks 期限のないサブタスクに、ステップの期間の中で期限を割り振るか（省略時は割り振る。api-design 11.2）
  * @param rules 繰り返しルール（api-design 9.2）。tasks と rules の少なくとも一方に1件以上必要
+ * @param updateExisting 同じタイトルの未完了の親タスクを、飛ばさずに更新するか（再計画。api-design 9.3。省略時は飛ばす）
  */
 public record PlanImportRequest(
         Long areaId,
         Boolean scheduleSubtasks,
+        Boolean updateExisting,
         @Size(max = 100, message = "親タスクは100件までです") List<@Valid PlanTask> tasks,
         @Size(max = 50, message = "繰り返しは50件までです") List<@Valid PlanRule> rules) {
 

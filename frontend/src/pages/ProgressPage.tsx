@@ -1,14 +1,16 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { scheduleSubtasks, type Plan, type PlanState, type PlanStep, type SubtaskSchedule } from '../api/plans.ts'
+import { fetchTask } from '../api/tasks.ts'
 import { AreaBadge } from '../areas/AreaBadge.tsx'
 import { useAreas } from '../areas/useAreas.ts'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { PageTitle } from '../components/PageTitle.tsx'
 import { usePlans } from '../hooks/usePlans.ts'
 import { useTaskPanel } from '../hooks/useTaskPanel.tsx'
-import { formatDate } from '../lib/date.ts'
+import { formatDate, todayKey } from '../lib/date.ts'
 import { formatEstimate } from '../lib/estimate.ts'
+import { buildPlanStatusText } from '../lib/planStatus.ts'
 import { useToast } from '../toast/useToast.ts'
 import { PAGE_TITLES } from '../views.ts'
 import listStyles from './TaskListPage.module.css'
@@ -111,6 +113,8 @@ function PlanCard({ plan, selectedId, onOpen }: PlanCardProps) {
         </p>
       )}
 
+      <CopyForAi plan={plan} />
+
       <details className={styles.steps}>
         <summary>ステップの一覧</summary>
         <ol className={styles.stepList}>
@@ -120,6 +124,47 @@ function PlanCard({ plan, selectedId, onOpen }: PlanCardProps) {
         </ol>
       </details>
     </li>
+  )
+}
+
+/**
+ * 再計画のために、計画の今の状態を AI に貼り付ける文章としてコピーする。
+ * iPad の Safari は、ボタンを押した処理の中でしかクリップボードに書けないので、
+ * 読み込みを待つ間もその処理の中に収まる ClipboardItem（中身を Promise で渡す）を使う。
+ */
+function CopyForAi({ plan }: { plan: Plan }) {
+  const { areas } = useAreas()
+  const { showToast } = useToast()
+
+  const buildText = async () => {
+    const steps = await Promise.all(plan.steps.map((s) => fetchTask(s.id)))
+    const areaName = areas.find((a) => a.id === plan.areaId)?.name ?? null
+    return buildPlanStatusText({ plan, steps, areaName, today: todayKey() })
+  }
+
+  const copy = async () => {
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+        const blob = buildText().then((text) => new Blob([text], { type: 'text/plain' }))
+        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])
+      } else {
+        await navigator.clipboard.writeText(await buildText())
+      }
+      showToast({
+        message: `「${plan.name}」の進み具合をコピーしました。Plan 画面のプロンプトの後に、AI に貼り付けてください`,
+      })
+    } catch {
+      showToast({ message: 'コピーできませんでした' })
+    }
+  }
+
+  return (
+    <p className={styles.copyRow}>
+      <button type="button" className={styles.scheduleButton} onClick={copy}>
+        AI に渡す用にコピー
+      </button>
+      <span className={styles.copyHint}>計画を見直すとき（遅れた・教材を変えた など）に使います</span>
+    </p>
   )
 }
 

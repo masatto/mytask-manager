@@ -55,6 +55,8 @@ type ParsedTask = {
   dueDate: string | null
   dueTime: string | null
   priority: Priority
+  /** JSON に優先度が書かれていたか（更新のとき、書かれていなければ今の優先度を残す） */
+  priorityGiven: boolean
   done: boolean
   estimateMinutes: number | null
   subtasks: ParsedTask[]
@@ -126,6 +128,7 @@ function parseOne(path: string, t: RawTask, subtasks: ParsedTask[], errors: Fiel
     dueDate: date,
     dueTime: time,
     priority,
+    priorityGiven: t.priority !== null,
     done: t.done === true,
     estimateMinutes: t.estimateMinutes,
     subtasks,
@@ -166,6 +169,7 @@ export function importPlan(db: Db, body: unknown, dryRun: boolean): PlanImportRe
   const r = new BodyReader(body)
   const areaId = r.integer('areaId')
   const scheduleSubtasks = r.boolean('scheduleSubtasks')
+  const updateExisting = r.boolean('updateExisting')
   const rawTasks = r.array('tasks') ?? []
   if (rawTasks.length > 100) {
     r.addError('tasks', '親タスクは100件までです')
@@ -224,39 +228,30 @@ export function importPlan(db: Db, body: unknown, dryRun: boolean): PlanImportRe
   const seen = new Set<string>()
   const rows: PlanImportRow[] = []
   let created = 0
+  let updated = 0
   for (const p of parsed) {
-    const duplicate = seen.has(p.title) || db.tasks.some((t) => t.parentId === null && t.title === p.title)
+    const repeated = seen.has(p.title)
     seen.add(p.title)
-    let id: number | null = null
-    if (!duplicate) {
+    const sameTitle = db.tasks.filter((t) => t.parentId === null && t.title === p.title).sort((a, b) => a.id - b.id)
+    if (!repeated && sameTitle.length === 0) {
       created++
-      if (!dryRun) {
-        id = save(db, p, areaId, now)
-      }
+      rows.push(createRow('CREATE', dryRun ? null : save(db, p, areaId, now), p))
+      continue
     }
-    rows.push({
-      action: duplicate ? 'SKIP_DUPLICATE' : 'CREATE',
-      id,
-      title: p.title,
-      dueDate: p.dueDate,
-      dueTime: p.dueTime,
-      priority: p.priority,
-      done: p.done,
-      estimateMinutes: p.estimateMinutes,
-      subtasks: p.subtasks.map((s) => ({
-        title: s.title,
-        done: s.done,
-        estimateMinutes: s.estimateMinutes,
-        dueDate: s.dueDate,
-        scheduled: s.scheduled,
-      })),
-    })
+    const target = repeated || updateExisting !== true ? undefined : sameTitle.find((t) => !isDone(t))
+    if (target === undefined) {
+      rows.push(createRow('SKIP_DUPLICATE', null, p))
+      continue
+    }
+    updated++
+    rows.push(updateTask(db, target, p, now, dryRun))
   }
   const ruleRows = importRules(db, parsedRules, areaId, day, dryRun)
   const rulesCreated = ruleRows.filter((row) => row.action === 'CREATE').length
   return {
     created,
-    skipped: rows.length - created,
+    updated,
+    skipped: rows.length - created - updated,
     tasks: rows,
     rulesCreated,
     rulesSkipped: ruleRows.length - rulesCreated,
@@ -488,6 +483,148 @@ function importRules(
       nextDates: nextOccurrences({ ...p.pattern, startDate: p.startDate, endDate: p.endDate }, day, NEXT_DATES),
     }
   })
+}
+
+function createRow(action: 'CREATE' | 'SKIP_DUPLICATE', id: number | null, p: ParsedTask): PlanImportRow {
+  return {
+    action,
+    id,
+    title: p.title,
+    dueDate: p.dueDate,
+    dueTime: p.dueTime,
+    priority: p.priority,
+    done: p.done,
+    estimateMinutes: p.estimateMinutes,
+    subtasks: p.subtasks.map((s) => ({
+      title: s.title,
+      action: 'CREATE',
+      done: s.done,
+      estimateMinutes: s.estimateMinutes,
+      dueDate: s.dueDate,
+      scheduled: s.scheduled,
+    })),
+  }
+}
+
+// ---- 既存の親タスクの更新（再計画。api-design 9.3） -----------------------------------
+
+function subtasksOf(db: Db, parentId: number): TaskRow[] {
+  return db.tasks.filter((t) => t.parentId === parentId).sort((a, b) => a.id - b.id)
+}
+
+/**
+ * JSON に書かれた項目だけを変える（書かれていない項目は今の値を残す）。エリアは変えない。
+ * サブタスクはタイトルで突き合わせ、未完了なら更新、完了済みならそのまま、無ければ追加する。
+ * JSON に無い既存のサブタスクは消さずに残す。
+ */
+function updateTask(db: Db, parent: TaskRow, p: ParsedTask, now: string, dryRun: boolean): PlanImportRow {
+  const existing = new Map<string, TaskRow>()
+  for (const sub of subtasksOf(db, parent.id)) {
+    if (!existing.has(sub.title)) {
+      existing.set(sub.title, sub)
+    }
+  }
+  const subRows: PlanImportRow['subtasks'] = []
+  for (const s of p.subtasks) {
+    const match = existing.get(s.title)
+    existing.delete(s.title)
+    const done = p.done || s.done
+    if (match !== undefined && isDone(match)) {
+      subRows.push({
+        title: s.title,
+        action: 'KEEP',
+        done: true,
+        estimateMinutes: match.estimateMinutes,
+        dueDate: match.dueDate,
+        scheduled: false,
+      })
+      continue
+    }
+    if (match === undefined) {
+      if (!dryRun) {
+        const sub = newTask(
+          db,
+          {
+            title: s.title,
+            memo: s.memo,
+            dueDate: s.dueDate,
+            dueTime: s.dueTime,
+            priority: s.priority,
+            parentId: parent.id,
+            areaId: parent.areaId,
+            estimateMinutes: s.estimateMinutes,
+          },
+          now,
+        )
+        if (done) {
+          changeStatus(sub, 'DONE', now)
+        }
+      }
+      subRows.push({
+        title: s.title,
+        action: 'CREATE',
+        done,
+        estimateMinutes: s.estimateMinutes,
+        dueDate: s.dueDate,
+        scheduled: s.scheduled,
+      })
+      continue
+    }
+    if (!dryRun) {
+      applyChanges(match, s, now)
+      if (done) {
+        changeStatus(match, 'DONE', now)
+      }
+    }
+    subRows.push({
+      title: s.title,
+      action: 'UPDATE',
+      done,
+      estimateMinutes: s.estimateMinutes ?? match.estimateMinutes,
+      dueDate: s.dueDate ?? match.dueDate,
+      scheduled: s.scheduled,
+    })
+  }
+  const row: PlanImportRow = {
+    action: 'UPDATE',
+    id: parent.id,
+    title: p.title,
+    dueDate: p.dueDate ?? parent.dueDate,
+    dueTime: p.dueDate !== null ? p.dueTime : parent.dueTime,
+    priority: p.priorityGiven ? p.priority : parent.priority,
+    done: p.done,
+    estimateMinutes: p.estimateMinutes ?? parent.estimateMinutes,
+    subtasks: subRows,
+  }
+  if (!dryRun) {
+    applyChanges(parent, p, now)
+    const subs = subtasksOf(db, parent.id)
+    if (p.done) {
+      // 完了の親は、JSON に無いサブタスクも含めてすべて完了にする
+      subs.forEach((sub) => changeStatus(sub, 'DONE', now))
+      changeStatus(parent, 'DONE', now)
+    } else if (parent.status === 'TODO' && subs.some(isDone)) {
+      changeStatus(parent, 'IN_PROGRESS', now)
+    }
+  }
+  return row
+}
+
+function applyChanges(task: TaskRow, p: ParsedTask, now: string) {
+  if (p.memo !== null) {
+    task.memo = p.memo
+  }
+  if (p.dueDate !== null) {
+    task.dueDate = p.dueDate
+    task.dueTime = p.dueTime
+  }
+  if (p.priorityGiven) {
+    task.priority = p.priority
+  }
+  if (p.estimateMinutes !== null) {
+    task.estimateMinutes = p.estimateMinutes
+  }
+  task.updatedAt = now
 }
 
 function save(db: Db, p: ParsedTask, areaId: number | null, now: string): number {

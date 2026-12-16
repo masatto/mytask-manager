@@ -243,3 +243,20 @@
   font-size: 14px;
   font-weight: 600;
 }
+
+/* 更新する親タスクの印（登録・飛ばすと見分ける） */
+.badgeUpdate {
+  background: #fdf3dc;
+  color: #8a5a00;
+}
+
+/* 確認画面の先頭の合計（目安の合計・最後の期限） */
+.totals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  margin: 16px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+}

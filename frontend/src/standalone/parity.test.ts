@@ -424,6 +424,82 @@ function scenario(): Step[] {
       },
     ],
     ['POST', '/plan-import', { areaId: 55, rules: [{ title: 'x', pattern: { type: 'DAILY' } }] }],
+    // 既存の親タスクの更新（再計画。api-design 9.3）
+    [
+      'POST',
+      '/plan-import',
+      {
+        areaId: 1,
+        tasks: [
+          {
+            title: '再計画 Step1: 準備',
+            memo: '元のメモ',
+            dueDate: '2026-12-20',
+            priority: 'HIGH',
+            estimateMinutes: 120,
+            subtasks: [
+              { title: '読む', estimateMinutes: 60 },
+              { title: '書く', estimateMinutes: 60 },
+              { title: '書く', estimateMinutes: 30 },
+            ],
+          },
+          { title: '再計画 Step2: 本番', dueDate: '2026-12-28', subtasks: [{ title: '話す' }] },
+          { title: '再計画 Step3: 終わった', done: true, subtasks: [{ title: 'a' }] },
+        ],
+      },
+    ],
+    ['GET', '/tasks/search?q=再計画'],
+    [
+      'POST',
+      '/plan-import?dryRun=true',
+      {
+        updateExisting: true,
+        tasks: [
+          {
+            title: '再計画 Step1: 準備',
+            dueDate: '2027-01-05',
+            dueTime: '09:30',
+            estimateMinutes: 200,
+            subtasks: [
+              { title: '書く', estimateMinutes: 90, priority: 'low' },
+              { title: '聞く', estimateMinutes: 50, done: true },
+              { title: '書く', estimateMinutes: 10 },
+              { title: '読む', memo: '新しいメモ' },
+            ],
+          },
+          { title: '再計画 Step3: 終わった', dueDate: '2027-01-10' },
+          { title: '再計画 Step1: 準備' },
+          { title: '再計画 Step4: 追加', dueDate: '2027-01-15', subtasks: [{ title: 'まとめる', estimateMinutes: 30 }] },
+        ],
+      },
+    ],
+    [
+      'POST',
+      '/plan-import',
+      {
+        updateExisting: true,
+        scheduleSubtasks: false,
+        tasks: [
+          {
+            title: '再計画 Step1: 準備',
+            dueDate: '2027-01-05',
+            dueTime: '09:30',
+            estimateMinutes: 200,
+            subtasks: [
+              { title: '書く', estimateMinutes: 90, priority: 'low' },
+              { title: '聞く', estimateMinutes: 50, done: true },
+              { title: '書く', estimateMinutes: 10 },
+            ],
+          },
+          { title: '再計画 Step2: 本番', done: true, subtasks: [{ title: '新しい作業' }] },
+        ],
+      },
+    ],
+    ['GET', '/tasks/search?q=再計画'],
+    ['GET', '/plans'],
+    ['POST', '/plan-import', { updateExisting: true, tasks: [{ title: '再計画 Step1: 準備', priority: 'MEDIUM' }] }],
+    ['GET', '/tasks/search?q=再計画'],
+    ['POST', '/plan-import', { updateExisting: 'yes', tasks: [{ title: 'x' }] }],
     ['POST', '/plan-import', { rules: 'x' }],
     ['POST', '/plan-import', { rules: [{ title: 'x', pattern: 'DAILY' }] }],
     ['GET', '/rules'],

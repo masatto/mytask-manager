@@ -107,4 +107,17 @@ describe('S5 設定（バックアップ）', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('バックアップファイルが不正です：JSON として読み込めません')
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   })
+
+  test('計画の取り込み用の JSON を選んだら、サーバーに送らずに Plan へ案内する', async () => {
+    const { requests } = installFakeApi({ 'GET /tasks/counts': () => EMPTY_COUNTS })
+    renderApp('/settings')
+    const user = userEvent.setup()
+
+    const plan = { area: 'Project', tasks: [{ title: '韓国語 Step1: ハングルを覚える', subtasks: [] }] }
+    await user.upload(await screen.findByLabelText('インポートするファイル'), backupFile(JSON.stringify(plan), 'plan.json'))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('これは計画の取り込み用の JSON')
+    expect(screen.getByRole('alert')).toHaveTextContent('「Plan」に貼り付けて')
+    expect(requests.some((r) => r.path.startsWith('/backup/import'))).toBe(false)
+  })
 })

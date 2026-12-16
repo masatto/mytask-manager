@@ -159,6 +159,8 @@ export default defineConfig(({ mode }) => {
             // バックエンドは 127.0.0.1 だけで待ち受けるので、localhost（IPv6 の ::1 になることがある）ではなく明示する
             '/api': `http://127.0.0.1:${apiPort}`,
           },
+      // テストでは、AI 用プロンプトの写し（tools/plan-import/PROMPT.md）がアプリのものと同じか読んで確かめる
+      fs: process.env.VITEST ? { allow: ['.', '../tools/plan-import'] } : undefined,
     },
     build: {
       // iPad 版は PC 版（backend に組み込む dist）と混ざらないよう別のフォルダーに出す

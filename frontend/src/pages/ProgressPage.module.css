@@ -234,3 +234,17 @@
   opacity: 0.6;
   cursor: default;
 }
+
+/* 「AI に渡す用にコピー」（再計画用） */
+.copyRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 12px 0 0;
+}
+
+.copyHint {
+  color: var(--color-text-sub);
+  font-size: 12px;
+}

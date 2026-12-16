@@ -39,11 +39,13 @@ export type PlanImportRequest = {
   scheduleSubtasks: boolean
   tasks: (PlanTaskInput & { subtasks?: PlanTaskInput[] | null | undefined })[]
   rules: PlanRuleInput[]
+  /** 同じタイトルの未完了の親タスクを、飛ばさずに更新するか（再計画。api-design 9.3） */
+  updateExisting: boolean
 }
 
 export type PlanImportRow = {
-  action: 'CREATE' | 'SKIP_DUPLICATE'
-  /** 登録した親タスクのID（dryRun と飛ばした行では null） */
+  action: 'CREATE' | 'UPDATE' | 'SKIP_DUPLICATE'
+  /** 登録した親タスクのID（dryRun と飛ばした行では null）。更新する行では dryRun でも更新先のID */
   id: number | null
   title: string
   dueDate: string | null
@@ -53,6 +55,8 @@ export type PlanImportRow = {
   estimateMinutes: number | null
   subtasks: {
     title: string
+    /** 更新する親の行で、追加（CREATE）・更新（UPDATE）・完了済みでそのまま（KEEP）のどれか。新しい親ではすべて CREATE */
+    action: 'CREATE' | 'UPDATE' | 'KEEP'
     done: boolean
     estimateMinutes: number | null
     dueDate: string | null
@@ -80,6 +84,8 @@ export type PlanImportRuleRow = {
 export type PlanImportResult = {
   /** 登録する（した）親タスクの数 */
   created: number
+  /** 更新する（した）親タスクの数 */
+  updated: number
   skipped: number
   tasks: PlanImportRow[]
   /** 登録する（した）繰り返しルールの数 */

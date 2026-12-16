@@ -138,6 +138,7 @@ describe('目安時間：計画の取り込み', () => {
         status: 200,
         body: {
           created: 1,
+          updated: 0,
           skipped: 0,
           rulesCreated: 0,
           rulesSkipped: 0,
