@@ -14,6 +14,7 @@ export function buildPlanPrompt({ areaNames, today }: { areaNames: string[]; tod
 - 親タスクには期限（日付、任意で時刻）、優先度（HIGH / MEDIUM / LOW）、目安時間（分）、メモ、エリアを付けられる
 - サブタスクにも目安時間を付けられる。画面では、サブタスクの目安の合計が親の目安を超えると知らせる
 - サブタスクの期限は付けなくてよい。取り込むときに Orbit が、前の親タスクの期限の翌日から親の期限までに、目安時間の割合で割り振る（遅れたサブタスクは赤く出る）
+- 決まった間隔でくり返す作業（毎日・毎週・毎月の定例作業）は「繰り返しルール」として登録できる。その日が来ると Orbit がその回のタスクを自動で作る（サブタスクのひな形も付けられる）
 - 使えるエリア: ${areas}
 - 今日の日付: ${today}
 
@@ -42,11 +43,13 @@ export function buildPlanPrompt({ areaNames, today }: { areaNames: string[]; tod
 8. 見積もりが締め切りに収まらない場合は、期限を勝手に圧縮せず、その事実と対案（範囲を削る・締め切りを延ばす）を伝える
 9. 優先度は原則 MEDIUM。他のタスクの前提になる、または締め切りが固定のものだけ HIGH にする
 10. 既に終わっている作業があれば、そのサブタスクに "done": true を付ける
+11. 週次の報告・毎日の振り返り・月末の締めのように決まった間隔でくり返す作業は、同じ親タスクを日付の数だけ並べず、繰り返しルールとして rules に入れる。1回きりの作業は tasks に入れる
 
 ## 進め方
 
 1. まず分割結果を表で見せて、私の確認を待ってください（この段階では JSON を出さない）
    - 親タスクごとに: 番号・タイトル・目安時間・期限・終了条件・サブタスクの一覧（それぞれの目安時間つき）
+   - 繰り返しがあれば: タイトル・繰り返し（例: 毎週 金）・開始日〜終了日・サブタスクのひな形
    - 最後に合計時間と最終日
 2. 私が修正を伝えたら反映して、もう一度表で見せてください
 3. 私が「OK」と言ったら、次の形式の JSON を1つのコードブロックだけで出力してください。JSON の中に説明やコメントを入れないこと
@@ -69,6 +72,22 @@ export function buildPlanPrompt({ areaNames, today }: { areaNames: string[]; tod
         { "title": "次にやる作業", "estimateMinutes": 120 }
       ]
     }
+  ],
+  "rules": [
+    {
+      "title": "プロジェクト名 週次報告",
+      "memo": "終了条件: 報告を送った",
+      "pattern": { "type": "WEEKLY", "daysOfWeek": ["FRI"] },
+      "startDate": "YYYY-MM-DD",
+      "endDate": "YYYY-MM-DD",
+      "dueTime": "17:00",
+      "priority": "MEDIUM",
+      "estimateMinutes": 30,
+      "subtasks": [
+        { "title": "進み具合をまとめる", "estimateMinutes": 20 },
+        { "title": "報告を送る", "estimateMinutes": 10 }
+      ]
+    }
   ]
 }
 \`\`\`
@@ -80,6 +99,11 @@ export function buildPlanPrompt({ areaNames, today }: { areaNames: string[]; tod
 - estimateMinutes: 目安時間（分の整数、1〜9999）。例: 1時間30分なら 90
 - メモの改行は \\n
 - サブタスクで使えるのは title・estimateMinutes と、必要なときだけ memo・dueDate・priority・done
+- rules: 繰り返しルールの一覧。無ければ []。tasks と rules のどちらかに1件以上必要
+- pattern.type: DAILY（毎日）/ WEEKLY（毎週。daysOfWeek に MON TUE WED THU FRI SAT SUN から1つ以上）/ MONTHLY（毎月。dayOfMonth に 1〜31、末日は -1）/ MANUAL（自動では作らず、必要なときに画面から作る）
+- startDate: 繰り返しを始める日（YYYY-MM-DD。省略すると今日）。endDate: 終わる日（終わりが無ければ null）
+- 繰り返しの dueTime は各回の期限の時刻（HH:mm または null）。各回の期限の日付は、その回の日になる
+- 繰り返しの subtasks は毎回作るサブタスクのひな形。使えるのは title・estimateMinutes・priority（20件まで）
 
 準備ができたら「分割する内容を教えてください」とだけ返してください。`
 }

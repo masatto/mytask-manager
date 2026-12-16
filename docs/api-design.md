@@ -482,8 +482,8 @@ TaskResponse に次の項目を加えて返す。
 
 | 項目 | 必須 | 入力チェック |
 |---|---|---|
-| `areaId` | | 登録先のエリア（null は未分類）。サブタスクも同じエリアに入る |
-| `tasks` | ○ | 1〜100件 |
+| `areaId` | | 登録先のエリア（null は未分類）。サブタスクと繰り返しルール（9.2）も同じエリアに入る |
+| `tasks` | | 100件まで。`tasks` と `rules`（9.2）を合わせて1件以上必要（どちらも空なら `tasks` の誤りとして 400） |
 | `title` | ○ | 1〜200文字（前後の空白は除く） |
 | `memo` | | 10,000 文字まで |
 | `dueDate` / `dueTime` | | 文字列で受け、`YYYY-MM-DD` / `HH:mm` として読めなければ 400。`dueDate` がないときは `dueTime` を指定できない |
@@ -496,18 +496,77 @@ TaskResponse に次の項目を加えて返す。
 - 親とサブタスクは1つのトランザクションで登録する。完了のサブタスクがあり、親が完了でなければ、親は `IN_PROGRESS` にする
 - `scheduleSubtasks`（省略時は true）：期限のないサブタスクに、11.2 と同じ決まりで期限を割り振る。期間は計画の並び順で「前の親の期限の翌日」から（最初の親と、前の親が完了のときは今日から）その親の期限まで。結果のサブタスクの行には `dueDate` と、割り振ったかどうかの `scheduled` を返す
 - `dryRun=true` なら登録せず、同じ形の結果を返す（`id` は null）
-- レスポンス：200
+- レスポンス：200（繰り返しルールの `rulesCreated` `rulesSkipped` `rules` は 9.2）
 
 ```json
 {
   "created": 1,
   "skipped": 1,
+  "rulesCreated": 0,
+  "rulesSkipped": 0,
+  "rules": [],
   "tasks": [
     { "action": "CREATE", "id": 231, "title": "…", "dueDate": "2026-10-20", "dueTime": null, "priority": "MEDIUM",
       "done": false, "subtasks": [{ "title": "環境を構築する", "done": true }] },
     { "action": "SKIP_DUPLICATE", "id": null, "title": "…", "dueDate": null, "dueTime": null, "priority": "MEDIUM",
       "done": false, "subtasks": [] }
   ]
+}
+```
+
+### 9.2 繰り返しルールの取り込み（`rules`）
+
+同じリクエストの `rules` に繰り返しルールを書くと、親タスクと一緒に登録できる（週次の報告のように、決まった間隔でくり返す作業を親タスクとして日付の数だけ並べずに済む）。
+
+```json
+{
+  "areaId": 3,
+  "tasks": [],
+  "rules": [
+    {
+      "title": "expense-flow 週次報告",
+      "memo": "終了条件: 報告を送った",
+      "priority": "MEDIUM",
+      "dueTime": "17:00",
+      "pattern": { "type": "WEEKLY", "daysOfWeek": ["FRI"] },
+      "startDate": "2026-10-16",
+      "endDate": "2026-11-27",
+      "estimateMinutes": 30,
+      "subtasks": [
+        { "title": "進み具合をまとめる", "estimateMinutes": 20 },
+        { "title": "報告を送る", "priority": "LOW" }
+      ]
+    }
+  ]
+}
+```
+
+| 項目 | 必須 | 入力チェック |
+|---|---|---|
+| `rules` | | 50件まで |
+| `title` | ○ | 1〜200文字（前後の空白は除く） |
+| `memo` | | 10,000 文字まで |
+| `priority` | | `HIGH` / `MEDIUM` / `LOW`（大文字小文字は問わない）。省略時は `MEDIUM` |
+| `dueTime` | | 各回の期限の時刻。`HH:mm` として読めなければ 400 |
+| `pattern` | ○ | `type` は `DAILY` / `WEEKLY` / `MONTHLY` / `MANUAL`（大文字小文字は問わない）。`WEEKLY` は `daysOfWeek` に `MON`〜`SUN` を1つ以上、`MONTHLY` は `dayOfMonth` に 1〜31 か -1（末日）。種類に要らない項目は捨てる |
+| `startDate` | | `YYYY-MM-DD`。省略時は今日 |
+| `endDate` | | `YYYY-MM-DD`。`startDate` より前なら 400 |
+| `estimateMinutes` | | 1〜9999 |
+| `subtasks` | | サブタスクのひな形（20件まで）。`title`（必須）・`priority`（省略時は `MEDIUM`）・`estimateMinutes` |
+
+- 誤りは 9.1 と同じく、タスクの誤りとまとめて `fieldErrors` で返す（`field` は `rules[0].pattern.daysOfWeek` の形）。誤りがあればタスクもルールも何も登録しない
+- 登録はルールの画面（4.1 POST `/rules`）と同じ処理で行う。有効（`active: true`）で作り、今日が発生日ならその回のタスクもすぐに作る（7章 決定事項3）
+- 同じタイトルのルール（停止中も含む）が既にあるもの、同じリクエストの中でタイトルが重なった2件目以降は登録せずに飛ばす
+- レスポンスの `rules` の各行は次の形。`nextDates` は今日以降の発生日（最大3件。手動のルールと、期間が過ぎたルールは空）
+
+```json
+{
+  "action": "CREATE", "id": 12, "title": "expense-flow 週次報告",
+  "pattern": { "type": "WEEKLY", "daysOfWeek": ["FRI"], "dayOfMonth": null },
+  "startDate": "2026-10-16", "endDate": "2026-11-27", "dueTime": "17:00", "priority": "MEDIUM",
+  "estimateMinutes": 30,
+  "subtasks": [{ "title": "進み具合をまとめる", "estimateMinutes": 20 }, { "title": "報告を送る", "estimateMinutes": null }],
+  "nextDates": ["2026-10-16", "2026-10-23", "2026-10-30"]
 }
 ```
 

@@ -1,10 +1,11 @@
-import type { PlanImportResult, PlanImportRow } from '../api/planImport.ts'
+import type { PlanImportResult, PlanImportRow, PlanImportRuleRow } from '../api/planImport.ts'
 import type { Plan, PlanState, PlanStep, SubtaskSchedule } from '../api/plans.ts'
 import type { FieldError } from '../api/client.ts'
-import type { Priority } from '../api/types.ts'
+import type { PatternType, Priority, Weekday } from '../api/types.ts'
 import { checkAreaExists } from './areas.ts'
-import { BodyReader, notFound, unreadable, validationErrors } from './errors.ts'
+import { BodyReader, notFound, unreadable, validation, validationErrors } from './errors.ts'
 import { remainingEstimate, sumMinutes, totalEstimate } from './estimates.ts'
+import { createRule, nextOccurrences } from './rules.ts'
 import type { Db, TaskRow } from './store.ts'
 import { changeStatus, isDone, newTask } from './tasks.ts'
 import { daysBetween, nowIso, parseDate, parseTime, plusDays, today } from './time.ts'
@@ -87,6 +88,18 @@ function readRawTask(r: BodyReader): RawTask {
   }
 }
 
+function parsePriority(path: string, value: string | null, errors: FieldError[]): Priority {
+  if (value === null) {
+    return 'MEDIUM'
+  }
+  const upper = value.trim().toUpperCase()
+  if (upper === 'HIGH' || upper === 'MEDIUM' || upper === 'LOW') {
+    return upper
+  }
+  errors.push({ field: `${path}.priority`, message: '優先度は HIGH / MEDIUM / LOW のどれかです' })
+  return 'MEDIUM'
+}
+
 /** 日付・時刻・優先度を解釈する。誤りはすべての項目について集めてから返す */
 function parseOne(path: string, t: RawTask, subtasks: ParsedTask[], errors: FieldError[]): ParsedTask {
   let date: string | null = null
@@ -106,15 +119,7 @@ function parseOne(path: string, t: RawTask, subtasks: ParsedTask[], errors: Fiel
       errors.push({ field: `${path}.dueTime`, message: '時刻だけの期限は設定できません。日付も指定してください' })
     }
   }
-  let priority: Priority = 'MEDIUM'
-  if (t.priority !== null) {
-    const upper = t.priority.trim().toUpperCase()
-    if (upper === 'HIGH' || upper === 'MEDIUM' || upper === 'LOW') {
-      priority = upper
-    } else {
-      errors.push({ field: `${path}.priority`, message: '優先度は HIGH / MEDIUM / LOW のどれかです' })
-    }
-  }
+  const priority = parsePriority(path, t.priority, errors)
   return {
     title: t.title.trim(),
     memo: t.memo === null || t.memo.trim() === '' ? null : t.memo,
@@ -161,13 +166,15 @@ export function importPlan(db: Db, body: unknown, dryRun: boolean): PlanImportRe
   const r = new BodyReader(body)
   const areaId = r.integer('areaId')
   const scheduleSubtasks = r.boolean('scheduleSubtasks')
-  const rawTasks = r.array('tasks')
-  if (rawTasks === null || rawTasks.length === 0) {
-    r.addError('tasks', 'タスクが1件もありません')
-  } else if (rawTasks.length > 100) {
+  const rawTasks = r.array('tasks') ?? []
+  if (rawTasks.length > 100) {
     r.addError('tasks', '親タスクは100件までです')
   }
-  const raws = (rawTasks ?? []).map((t, i) => {
+  const rawRuleList = r.array('rules') ?? []
+  if (rawRuleList.length > 50) {
+    r.addError('rules', '繰り返しは50件までです')
+  }
+  const raws = rawTasks.map((t, i) => {
     const tr = r.nested(`tasks[${i}]`, t)
     if (tr === null) {
       throw unreadable()
@@ -186,20 +193,32 @@ export function importPlan(db: Db, body: unknown, dryRun: boolean): PlanImportRe
     })
     return { task, subs }
   })
+  const rawRules = rawRuleList.map((x, i) => {
+    const rr = r.nested(`rules[${i}]`, x)
+    if (rr === null) {
+      throw unreadable()
+    }
+    return readRawRule(rr)
+  })
   r.check()
 
+  if (raws.length === 0 && rawRules.length === 0) {
+    throw validation('tasks', 'タスクも繰り返しも1件もありません')
+  }
   checkAreaExists(db, areaId, 'areaId')
+  const day = today()
   const errors: FieldError[] = []
   let parsed = raws.map(({ task, subs }, i) => {
     const path = `tasks[${i}]`
     const subtasks = subs.map((s, j) => parseOne(`${path}.subtasks[${j}]`, s, [], errors))
     return parseOne(path, task, subtasks, errors)
   })
+  const parsedRules = parseRules(rawRules, day, errors)
   if (errors.length > 0) {
     throw validationErrors(errors)
   }
   if (scheduleSubtasks !== false) {
-    parsed = scheduleImported(parsed, today())
+    parsed = scheduleImported(parsed, day)
   }
   const now = nowIso()
   const seen = new Set<string>()
@@ -233,7 +252,242 @@ export function importPlan(db: Db, body: unknown, dryRun: boolean): PlanImportRe
       })),
     })
   }
-  return { created, skipped: rows.length - created, tasks: rows }
+  const ruleRows = importRules(db, parsedRules, areaId, day, dryRun)
+  const rulesCreated = ruleRows.filter((row) => row.action === 'CREATE').length
+  return {
+    created,
+    skipped: rows.length - created,
+    tasks: rows,
+    rulesCreated,
+    rulesSkipped: ruleRows.length - rulesCreated,
+    rules: ruleRows,
+  }
+}
+
+// ---- 繰り返しルールの取り込み（api-design 9.2） --------------------------------------
+
+/** 確認画面に出す、繰り返しの次の発生日の数 */
+const NEXT_DATES = 3
+const PATTERN_TYPES: readonly PatternType[] = ['DAILY', 'WEEKLY', 'MONTHLY', 'MANUAL']
+const WEEKDAYS: readonly Weekday[] = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']
+
+type RawRule = {
+  title: string
+  memo: string | null
+  priority: string | null
+  dueTime: string | null
+  pattern: { type: string; daysOfWeek: (string | null)[] | null; dayOfMonth: number | null }
+  startDate: string | null
+  endDate: string | null
+  estimateMinutes: number | null
+  subtasks: { title: string; priority: string | null; estimateMinutes: number | null }[]
+}
+
+type ParsedPattern = { type: PatternType; daysOfWeek: Weekday[] | null; dayOfMonth: number | null }
+
+type ParsedRule = {
+  title: string
+  memo: string | null
+  priority: Priority
+  dueTime: string | null
+  pattern: ParsedPattern
+  startDate: string
+  endDate: string | null
+  estimateMinutes: number | null
+  templates: { title: string; priority: Priority; estimateMinutes: number | null }[]
+}
+
+/** Jackson と同じく、数値・真偽値は文字列として受け付ける */
+function scalarString(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null
+  }
+  if (typeof value === 'string') {
+    return value
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  throw unreadable()
+}
+
+/** PlanRule の Bean Validation に当たる部分 */
+function readRawRule(r: BodyReader): RawRule {
+  const title = r.requiredText('title', 200, TITLE_REQUIRED, TITLE_SIZE)
+  const memo = r.optionalText('memo', 10000, MEMO_SIZE)
+  const priority = r.string('priority')
+  const dueTime = r.string('dueTime')
+  const pr = r.nested('pattern')
+  let pattern: RawRule['pattern'] = { type: '', daysOfWeek: null, dayOfMonth: null }
+  if (pr === null) {
+    r.addError('pattern', 'パターンは必須です')
+  } else {
+    const type = pr.string('type')
+    if (type === null || type.trim() === '') {
+      pr.addError('type', 'パターンの種類は必須です')
+    }
+    const days = pr.array('daysOfWeek')
+    pattern = { type: type ?? '', daysOfWeek: days === null ? null : days.map(scalarString), dayOfMonth: pr.integer('dayOfMonth') }
+  }
+  const startDate = r.string('startDate')
+  const endDate = r.string('endDate')
+  const estimateMinutes = r.estimate('estimateMinutes', ESTIMATE_RANGE)
+  const rawSubs = r.array('subtasks') ?? []
+  if (rawSubs.length > 20) {
+    r.addError('subtasks', 'サブタスクのひな形は20件までです')
+  }
+  const subtasks = rawSubs.map((x, j) => {
+    const sr = r.nested(`subtasks[${j}]`, x)
+    if (sr === null) {
+      throw unreadable()
+    }
+    return {
+      title: sr.requiredText('title', 200, TITLE_REQUIRED, TITLE_SIZE),
+      priority: sr.string('priority'),
+      estimateMinutes: sr.estimate('estimateMinutes', ESTIMATE_RANGE),
+    }
+  })
+  return { title, memo, priority, dueTime, pattern, startDate, endDate, estimateMinutes, subtasks }
+}
+
+function parseDateField(field: string, value: string | null, errors: FieldError[]): string | null {
+  if (value === null) {
+    return null
+  }
+  const date = parseDate(value)
+  if (date === null) {
+    errors.push({ field, message: '日付は YYYY-MM-DD で指定してください' })
+  }
+  return date
+}
+
+/** 開始日を省略したら今日から。パターンの項目間の決まりはルールの画面と同じ */
+function parseRules(rules: RawRule[], day: string, errors: FieldError[]): ParsedRule[] {
+  const result: ParsedRule[] = []
+  rules.forEach((rr, i) => {
+    const path = `rules[${i}]`
+    const before = errors.length
+    const priority = parsePriority(path, rr.priority, errors)
+    let dueTime: string | null = null
+    if (rr.dueTime !== null) {
+      dueTime = parseTime(rr.dueTime)
+      if (dueTime === null) {
+        errors.push({ field: `${path}.dueTime`, message: '時刻は HH:mm で指定してください' })
+      }
+    }
+    const startDate = rr.startDate === null ? day : parseDateField(`${path}.startDate`, rr.startDate, errors)
+    const endDate = parseDateField(`${path}.endDate`, rr.endDate, errors)
+    if (startDate !== null && endDate !== null && endDate < startDate) {
+      errors.push({ field: `${path}.endDate`, message: '終了日は開始日以降にしてください' })
+    }
+    const pattern = parsePattern(`${path}.pattern`, rr.pattern, errors)
+    const templates = rr.subtasks.map((t, j) => ({
+      title: t.title.trim(),
+      priority: parsePriority(`${path}.subtasks[${j}]`, t.priority, errors),
+      estimateMinutes: t.estimateMinutes,
+    }))
+    if (errors.length > before) {
+      return
+    }
+    result.push({
+      title: rr.title.trim(),
+      memo: rr.memo === null || rr.memo.trim() === '' ? null : rr.memo,
+      priority,
+      dueTime,
+      pattern: pattern!,
+      startDate: startDate!,
+      endDate,
+      estimateMinutes: rr.estimateMinutes,
+      templates,
+    })
+  })
+  return result
+}
+
+/** パターンの種類に要らない項目（毎日の曜日など）は捨てる */
+function parsePattern(path: string, p: RawRule['pattern'], errors: FieldError[]): ParsedPattern | null {
+  const type = p.type.trim().toUpperCase()
+  if (!(PATTERN_TYPES as readonly string[]).includes(type)) {
+    errors.push({ field: `${path}.type`, message: '繰り返しの種類は DAILY / WEEKLY / MONTHLY / MANUAL のどれかです' })
+    return null
+  }
+  switch (type as PatternType) {
+    case 'WEEKLY': {
+      const names = p.daysOfWeek ?? []
+      if (names.length === 0) {
+        errors.push({ field: `${path}.daysOfWeek`, message: '曜日を1つ以上指定してください' })
+        return null
+      }
+      const set = new Set<string>()
+      for (const name of names) {
+        const upper = (name ?? '').trim().toUpperCase()
+        if (!(WEEKDAYS as readonly string[]).includes(upper)) {
+          errors.push({
+            field: `${path}.daysOfWeek`,
+            message: '曜日は MON / TUE / WED / THU / FRI / SAT / SUN で指定してください',
+          })
+          return null
+        }
+        set.add(upper)
+      }
+      // EnumSet と同じく月曜始まりの順にする
+      return { type: 'WEEKLY', daysOfWeek: WEEKDAYS.filter((w) => set.has(w)), dayOfMonth: null }
+    }
+    case 'MONTHLY': {
+      const day = p.dayOfMonth
+      if (day === null || (day !== -1 && (day < 1 || day > 31))) {
+        errors.push({ field: `${path}.dayOfMonth`, message: '日付は1〜31、末日は -1 で指定してください' })
+        return null
+      }
+      return { type: 'MONTHLY', daysOfWeek: null, dayOfMonth: day }
+    }
+    default:
+      return { type: type as PatternType, daysOfWeek: null, dayOfMonth: null }
+  }
+}
+
+/** 登録はルールの画面と同じ処理（createRule）で行うので、今日が発生日ならその回のタスクもすぐに作られる */
+function importRules(
+  db: Db,
+  rules: ParsedRule[],
+  areaId: number | null,
+  day: string,
+  dryRun: boolean,
+): PlanImportRuleRow[] {
+  const seen = new Set<string>()
+  return rules.map((p) => {
+    const duplicate = seen.has(p.title) || db.rules.some((r) => r.title === p.title)
+    seen.add(p.title)
+    let id: number | null = null
+    if (!duplicate && !dryRun) {
+      id = createRule(db, {
+        title: p.title,
+        memo: p.memo,
+        priority: p.priority,
+        dueTime: p.dueTime,
+        pattern: p.pattern,
+        startDate: p.startDate,
+        endDate: p.endDate,
+        active: true,
+        areaId,
+        estimateMinutes: p.estimateMinutes,
+        subtaskTemplates: p.templates,
+      }).id
+    }
+    return {
+      action: duplicate ? 'SKIP_DUPLICATE' : 'CREATE',
+      id,
+      title: p.title,
+      pattern: p.pattern,
+      startDate: p.startDate,
+      endDate: p.endDate,
+      dueTime: p.dueTime,
+      priority: p.priority,
+      estimateMinutes: p.estimateMinutes,
+      subtasks: p.templates.map((t) => ({ title: t.title, estimateMinutes: t.estimateMinutes })),
+      nextDates: nextOccurrences({ ...p.pattern, startDate: p.startDate, endDate: p.endDate }, day, NEXT_DATES),
+    }
+  })
 }
 
 function save(db: Db, p: ParsedTask, areaId: number | null, now: string): number {
