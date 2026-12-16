@@ -495,19 +495,21 @@ TaskResponse に次の項目を加えて返す。
 - 同じタイトルの親タスク（完了済みも含む）が既にあるもの、同じ計画の中でタイトルが重なった2件目以降は登録せずに飛ばす（同じ計画を2回取り込んでも二重にならない）
 - 親とサブタスクは1つのトランザクションで登録する。完了のサブタスクがあり、親が完了でなければ、親は `IN_PROGRESS` にする
 - `scheduleSubtasks`（省略時は true）：期限のないサブタスクに、11.2 と同じ決まりで期限を割り振る。期間は計画の並び順で「前の親の期限の翌日」から（最初の親と、前の親が完了のときは今日から）その親の期限まで。結果のサブタスクの行には `dueDate` と、割り振ったかどうかの `scheduled` を返す
-- `dryRun=true` なら登録せず、同じ形の結果を返す（`id` は null）
-- レスポンス：200（繰り返しルールの `rulesCreated` `rulesSkipped` `rules` は 9.2）
+- `updateExisting`（省略時は false）：true なら、同じタイトルの未完了の親タスクを飛ばさずに更新する（9.3）
+- `dryRun=true` なら登録せず、同じ形の結果を返す（新しく作る行の `id` は null。更新する行は既存の id）
+- レスポンス：200（繰り返しルールの `rulesCreated` `rulesSkipped` `rules` は 9.2、`updated` とサブタスクの行の `action` は 9.3）
 
 ```json
 {
   "created": 1,
+  "updated": 0,
   "skipped": 1,
   "rulesCreated": 0,
   "rulesSkipped": 0,
   "rules": [],
   "tasks": [
     { "action": "CREATE", "id": 231, "title": "…", "dueDate": "2026-10-20", "dueTime": null, "priority": "MEDIUM",
-      "done": false, "subtasks": [{ "title": "環境を構築する", "done": true }] },
+      "done": false, "subtasks": [{ "title": "環境を構築する", "action": "CREATE", "done": true, "estimateMinutes": null, "dueDate": null, "scheduled": false }] },
     { "action": "SKIP_DUPLICATE", "id": null, "title": "…", "dueDate": null, "dueTime": null, "priority": "MEDIUM",
       "done": false, "subtasks": [] }
   ]
@@ -569,6 +571,22 @@ TaskResponse に次の項目を加えて返す。
   "nextDates": ["2026-10-16", "2026-10-23", "2026-10-30"]
 }
 ```
+
+### 9.3 既存の親タスクの更新（`updateExisting`）
+
+計画を見直したとき（再計画）に、AI が出し直した JSON をそのまま取り込めるようにする。既定（false）の動きは 9.1 のまま変えない。
+
+- 対象は、同じタイトルの親タスクのうち、いちばん古い未完了のもの。未完了のものが無ければ（完了済みだけなら）従来どおり `SKIP_DUPLICATE`。同じ計画の中でタイトルが重なった2件目以降も飛ばす
+- 親は、JSON に書かれた項目だけを変える（`memo` が null でなければメモ、`dueDate` があれば期限の日付と時刻、`priority` があれば優先度、`estimateMinutes` があれば目安）。タイトルとエリアは変えない
+- サブタスクはタイトルで突き合わせる（同じタイトルが複数あれば先のもの）
+  - 一致して完了済み → `KEEP`（何も変えない）
+  - 一致して未完了 → `UPDATE`（書かれた項目だけ変え、`done: true` なら完了にする）
+  - 一致しない → `CREATE`（親のエリアで足す）
+  - JSON に無い既存のサブタスクは消さない
+- 親に `done: true` があれば、サブタスクも含めてすべて完了にする。そうでなく、親が `TODO` で完了のサブタスクがあれば `IN_PROGRESS` にする
+- `scheduleSubtasks` の期限の割り振りは、更新した親の、期限のない未完了のサブタスク（既存も含む）にも行う
+- 繰り返しルールは更新しない（同じタイトルなら 9.2 のとおり飛ばす）
+- レスポンスの `updated` は更新した親の数。行の `action` は `UPDATE`、`id` は既存の id（dryRun でも）、値は更新後の状態。サブタスクの行の `action` は `CREATE` / `UPDATE` / `KEEP`（新しく作る親の行では `CREATE`）
 
 ## 10. 目安時間（Phase 15 で追加）
 

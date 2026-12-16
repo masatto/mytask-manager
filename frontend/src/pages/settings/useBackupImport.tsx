@@ -3,7 +3,17 @@ import { useState } from 'react'
 import { importBackup, restoreAutoBackup, type ImportSummary } from '../../api/backup.ts'
 import { ApiRequestError } from '../../api/client.ts'
 import { ConfirmDialog } from '../../components/ConfirmDialog.tsx'
+import { jsonKind, PLAN_JSON_IN_BACKUP } from '../../lib/jsonKind.ts'
 import { useToast } from '../../toast/useToast.ts'
+
+/** 読めない JSON はサーバーの検証に任せる（理由はそちらで出す） */
+function isPlanJson(json: string): boolean {
+  try {
+    return jsonKind(JSON.parse(json)) === 'plan'
+  } catch {
+    return false
+  }
+}
 
 /** D3 で確認待ちの取り込み。source は表示用の名前（ファイル名） */
 type PendingImport = { source: string; summary: ImportSummary; apply: () => Promise<void> }
@@ -32,6 +42,10 @@ export function useBackupImport() {
     setChecking(true)
     try {
       const json = await file.text()
+      if (isPlanJson(json)) {
+        setError(PLAN_JSON_IN_BACKUP)
+        return
+      }
       const summary = await importBackup(json, true)
       setPending({ source: file.name, summary, apply: () => importBackup(json, false) })
     } catch (e) {

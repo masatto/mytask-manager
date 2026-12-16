@@ -5,6 +5,7 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -192,6 +193,136 @@ class PlanImportApiTest {
         importPlan("{\"areaId\":9999,\"tasks\":[{\"title\":\"a\"}]}", true)
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.fieldErrors[0].field").value("areaId"));
+    }
+
+    // ---- 既存の親タスクの更新（再計画。api-design 9.3） ---------------------------------
+
+    private static final String FIRST_PLAN = """
+            {"tasks":[
+              {"title":"韓国語 Step1: ハングル","memo":"最初のメモ","dueDate":"2026-10-20","priority":"HIGH","estimateMinutes":120,
+               "subtasks":[{"title":"母音を覚える","estimateMinutes":60},{"title":"子音を覚える","estimateMinutes":60}]},
+              {"title":"韓国語 Step2: あいさつ","dueDate":"2026-10-25","subtasks":[{"title":"あいさつを覚える"}]}
+            ]}
+            """;
+
+    private long findParentId(String title) throws Exception {
+        String body = mockMvc.perform(get("/api/tasks/search").param("q", title))
+                .andReturn().getResponse().getContentAsString();
+        return ((Number) JsonPath.read(body, "$.items[0].task.id")).longValue();
+    }
+
+    @Test
+    void 更新しない設定では同じタイトルは従来どおり飛ばす() throws Exception {
+        importPlan(FIRST_PLAN, false).andExpect(status().isOk());
+        importPlan(FIRST_PLAN.replace("{\"tasks\"", "{\"updateExisting\":false,\"tasks\""), false)
+                .andExpect(jsonPath("$.updated").value(0))
+                .andExpect(jsonPath("$.skipped").value(2))
+                .andExpect(jsonPath("$.tasks[*].action", contains("SKIP_DUPLICATE", "SKIP_DUPLICATE")));
+    }
+
+    @Test
+    void 更新では書かれた項目だけを変えサブタスクを突き合わせる() throws Exception {
+        long areaId = createArea();
+        importPlan(FIRST_PLAN.replace("{\"tasks\"", "{\"areaId\":" + areaId + ",\"tasks\""), false)
+                .andExpect(status().isOk());
+        long step1 = findParentId("ハングル");
+        String body = mockMvc.perform(get("/api/tasks/" + step1)).andReturn().getResponse().getContentAsString();
+        long vowels = ((Number) JsonPath.read(body, "$.subtasks[0].id")).longValue();
+        // 母音は終わった
+        mockMvc.perform(patch("/api/tasks/" + vowels + "/status").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"status\":\"DONE\"}")).andExpect(status().isOk());
+
+        String replan = """
+                {"updateExisting":true,"scheduleSubtasks":false,"tasks":[
+                  {"title":"韓国語 Step1: ハングル","dueDate":"2026-10-27","estimateMinutes":180,
+                   "subtasks":[
+                     {"title":"母音を覚える","estimateMinutes":30},
+                     {"title":"子音を覚える","estimateMinutes":90,"dueDate":"2026-10-26"},
+                     {"title":"パッチムを覚える","estimateMinutes":60}]},
+                  {"title":"韓国語 Step3: 自己紹介","dueDate":"2026-11-03","subtasks":[{"title":"例文を覚える"}]}
+                ]}
+                """;
+        importPlan(replan, true)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.created").value(1))
+                .andExpect(jsonPath("$.updated").value(1))
+                .andExpect(jsonPath("$.skipped").value(0))
+                .andExpect(jsonPath("$.tasks[0].action").value("UPDATE"))
+                // 更新する行は dryRun でも更新先の ID を返す
+                .andExpect(jsonPath("$.tasks[0].id").value((int) step1))
+                .andExpect(jsonPath("$.tasks[0].dueDate").value("2026-10-27"))
+                // 書かれていない優先度は今の値を見せる
+                .andExpect(jsonPath("$.tasks[0].priority").value("HIGH"))
+                .andExpect(jsonPath("$.tasks[0].subtasks[*].action", contains("KEEP", "UPDATE", "CREATE")))
+                .andExpect(jsonPath("$.tasks[0].subtasks[0].done").value(true))
+                .andExpect(jsonPath("$.tasks[0].subtasks[0].estimateMinutes").value(60))
+                .andExpect(jsonPath("$.tasks[1].action").value("CREATE"));
+        // dryRun では何も変わらない
+        mockMvc.perform(get("/api/tasks/" + step1))
+                .andExpect(jsonPath("$.dueDate").value("2026-10-20"))
+                .andExpect(jsonPath("$.subtasks", hasSize(2)));
+
+        importPlan(replan, false).andExpect(status().isOk()).andExpect(jsonPath("$.updated").value(1));
+        mockMvc.perform(get("/api/tasks/" + step1))
+                .andExpect(jsonPath("$.dueDate").value("2026-10-27"))
+                .andExpect(jsonPath("$.estimateMinutes").value(180))
+                .andExpect(jsonPath("$.priority").value("HIGH"))
+                .andExpect(jsonPath("$.memo").value("最初のメモ"))
+                .andExpect(jsonPath("$.areaId").value((int) areaId))
+                .andExpect(jsonPath("$.status").value("IN_PROGRESS"))
+                .andExpect(jsonPath("$.subtasks[*].title", contains("母音を覚える", "子音を覚える", "パッチムを覚える")))
+                // 完了済みのサブタスクは変えない
+                .andExpect(jsonPath("$.subtasks[0].status").value("DONE"))
+                .andExpect(jsonPath("$.subtasks[0].estimateMinutes").value(60))
+                .andExpect(jsonPath("$.subtasks[1].estimateMinutes").value(90))
+                .andExpect(jsonPath("$.subtasks[1].dueDate").value("2026-10-26"))
+                .andExpect(jsonPath("$.subtasks[2].status").value("TODO"))
+                .andExpect(jsonPath("$.subtasks[2].areaId").value((int) areaId));
+        // JSON に無い Step2 はそのまま残る
+        mockMvc.perform(get("/api/tasks/search").param("q", "あいさつ"))
+                .andExpect(jsonPath("$.items[0].task.dueDate").value("2026-10-25"));
+    }
+
+    @Test
+    void 更新では期限の割り振りを既存の未完了サブタスクにも行う() throws Exception {
+        importPlan(FIRST_PLAN, false).andExpect(status().isOk());
+        long step1 = findParentId("ハングル");
+        importPlan("""
+                {"updateExisting":true,"tasks":[
+                  {"title":"韓国語 Step1: ハングル","dueDate":"2026-10-23",
+                   "subtasks":[{"title":"母音を覚える","estimateMinutes":60},{"title":"子音を覚える","estimateMinutes":60}]}
+                ]}
+                """, false)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tasks[0].subtasks[*].scheduled", contains(true, true)));
+        // 今日（10/14）から 10/23 までの10日を、目安の割合で半分ずつ
+        mockMvc.perform(get("/api/tasks/" + step1))
+                .andExpect(jsonPath("$.subtasks[*].dueDate", contains("2026-10-18", "2026-10-23")));
+    }
+
+    @Test
+    void 完了済みの親は更新せずに飛ばし完了にする指定ならサブタスクもすべて完了にする() throws Exception {
+        importPlan(FIRST_PLAN, false).andExpect(status().isOk());
+        long step1 = findParentId("ハングル");
+        importPlan("""
+                {"updateExisting":true,"tasks":[
+                  {"title":"韓国語 Step1: ハングル","done":true,"subtasks":[{"title":"母音を覚える"}]},
+                  {"title":"韓国語 Step1: ハングル"}
+                ]}
+                """, false)
+                .andExpect(jsonPath("$.updated").value(1))
+                .andExpect(jsonPath("$.skipped").value(1))
+                .andExpect(jsonPath("$.tasks[*].action", contains("UPDATE", "SKIP_DUPLICATE")));
+        mockMvc.perform(get("/api/tasks/" + step1))
+                .andExpect(jsonPath("$.status").value("DONE"))
+                .andExpect(jsonPath("$.subtasks[*].status", contains("DONE", "DONE")));
+        // 完了した親は、もう更新しない
+        importPlan("""
+                {"updateExisting":true,"tasks":[{"title":"韓国語 Step1: ハングル","dueDate":"2026-12-01"}]}
+                """, false)
+                .andExpect(jsonPath("$.updated").value(0))
+                .andExpect(jsonPath("$.tasks[0].action").value("SKIP_DUPLICATE"));
+        mockMvc.perform(get("/api/tasks/" + step1)).andExpect(jsonPath("$.dueDate").value("2026-10-20"));
     }
 
     // ---- 繰り返しルール（api-design 9.2） ----------------------------------------------

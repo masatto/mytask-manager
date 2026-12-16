@@ -8,8 +8,11 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import org.springframework.stereotype.Service;
@@ -21,6 +24,7 @@ import com.masatto.mytask.common.ApiException;
 import com.masatto.mytask.plan.dto.PlanImportRequest;
 import com.masatto.mytask.plan.dto.PlanImportResponse;
 import com.masatto.mytask.plan.dto.PlanImportResponse.Action;
+import com.masatto.mytask.plan.dto.PlanImportResponse.SubAction;
 import com.masatto.mytask.rule.PatternType;
 import com.masatto.mytask.rule.RecurrencePattern;
 import com.masatto.mytask.rule.RecurrenceRuleRepository;
@@ -38,6 +42,7 @@ import lombok.RequiredArgsConstructor;
 /**
  * 計画の取り込み（api-design 9章）。親タスクとサブタスクをまとめて1つのトランザクションで登録する。
  * 同じタイトルの親タスクが既にあるものは飛ばす（同じ計画を2回取り込んでも二重にならない）。
+ * updateExisting なら、同じタイトルの未完了の親タスクを飛ばさずに更新する（再計画。api-design 9.3）。
  * 繰り返しルールも同じ JSON で取り込める（api-design 9.2）。こちらも同じタイトルのルールがあれば飛ばす。
  */
 @Service
@@ -57,17 +62,22 @@ public class PlanImportService {
     private record ParsedRule(RuleRequest request, RecurrencePattern pattern) {
     }
 
-    /** 入力を解釈した結果。親1件とそのサブタスク。scheduled は期限を自動で割り振ったサブタスク */
+    /**
+     * 入力を解釈した結果。親1件とそのサブタスク。scheduled は期限を自動で割り振ったサブタスク。
+     * priorityGiven は JSON に優先度が書かれていたか（更新のとき、書かれていなければ今の優先度を残す）
+     */
     private record ParsedTask(String title, String memo, LocalDate dueDate, LocalTime dueTime, Priority priority,
-            boolean done, Integer estimateMinutes, List<ParsedTask> subtasks, boolean scheduled) {
+            boolean priorityGiven, boolean done, Integer estimateMinutes, List<ParsedTask> subtasks,
+            boolean scheduled) {
 
         ParsedTask withSubtasks(List<ParsedTask> newSubtasks) {
-            return new ParsedTask(title, memo, dueDate, dueTime, priority, done, estimateMinutes, newSubtasks,
-                    scheduled);
+            return new ParsedTask(title, memo, dueDate, dueTime, priority, priorityGiven, done, estimateMinutes,
+                    newSubtasks, scheduled);
         }
 
         ParsedTask scheduledOn(LocalDate date) {
-            return new ParsedTask(title, memo, date, null, priority, done, estimateMinutes, subtasks, true);
+            return new ParsedTask(title, memo, date, null, priority, priorityGiven, done, estimateMinutes, subtasks,
+                    true);
         }
     }
 
@@ -91,30 +101,122 @@ public class PlanImportService {
         }
 
         Instant now = Instant.now(clock);
+        boolean updateExisting = Boolean.TRUE.equals(request.updateExisting());
         Set<String> seen = new HashSet<>();
         List<PlanImportResponse.Row> rows = new ArrayList<>();
         int created = 0;
+        int updated = 0;
         for (ParsedTask p : parsed) {
-            boolean duplicate = !seen.add(p.title()) || taskRepository.existsByParentIdIsNullAndTitle(p.title());
-            Long id = null;
-            if (!duplicate) {
+            boolean repeated = !seen.add(p.title());
+            if (!repeated && !taskRepository.existsByParentIdIsNullAndTitle(p.title())) {
                 created++;
-                if (!dryRun) {
-                    id = save(p, request.areaId(), now);
-                }
+                Long id = dryRun ? null : save(p, request.areaId(), now);
+                rows.add(createRow(Action.CREATE, id, p));
+                continue;
             }
-            rows.add(new PlanImportResponse.Row(
-                    duplicate ? Action.SKIP_DUPLICATE : Action.CREATE,
-                    id, p.title(), p.dueDate(), p.dueTime(), p.priority(), p.done(), p.estimateMinutes(),
-                    p.subtasks().stream()
-                            .map(s -> new PlanImportResponse.SubRow(s.title(), s.done(), s.estimateMinutes(),
-                                    s.dueDate(), s.scheduled()))
-                            .toList()));
+            Optional<Task> target = repeated || !updateExisting ? Optional.empty()
+                    : taskRepository.findByParentIdIsNullAndTitleOrderByIdAsc(p.title()).stream()
+                            .filter(t -> !t.isDone())
+                            .findFirst();
+            if (target.isEmpty()) {
+                rows.add(createRow(Action.SKIP_DUPLICATE, null, p));
+                continue;
+            }
+            updated++;
+            rows.add(update(target.get(), p, now, dryRun));
         }
         List<PlanImportResponse.RuleRow> ruleRows = importRules(parsedRules, today, dryRun);
         int rulesCreated = (int) ruleRows.stream().filter(r -> r.action() == Action.CREATE).count();
-        return new PlanImportResponse(created, rows.size() - created, rows, rulesCreated,
+        return new PlanImportResponse(created, updated, rows.size() - created - updated, rows, rulesCreated,
                 ruleRows.size() - rulesCreated, ruleRows);
+    }
+
+    private static PlanImportResponse.Row createRow(Action action, Long id, ParsedTask p) {
+        return new PlanImportResponse.Row(action, id, p.title(), p.dueDate(), p.dueTime(), p.priority(), p.done(),
+                p.estimateMinutes(),
+                p.subtasks().stream()
+                        .map(s -> new PlanImportResponse.SubRow(s.title(), SubAction.CREATE, s.done(),
+                                s.estimateMinutes(), s.dueDate(), s.scheduled()))
+                        .toList());
+    }
+
+    // ---- 既存の親タスクの更新（再計画。api-design 9.3） -------------------------------
+
+    /**
+     * JSON に書かれた項目だけを変える（書かれていない項目は今の値を残す）。エリアは変えない。
+     * サブタスクはタイトルで突き合わせ、未完了なら更新、完了済みならそのまま、無ければ追加する。
+     * JSON に無い既存のサブタスクは消さずに残す。
+     */
+    private PlanImportResponse.Row update(Task parent, ParsedTask p, Instant now, boolean dryRun) {
+        Map<String, Task> existing = new LinkedHashMap<>();
+        for (Task sub : taskRepository.findByParentIdOrderByIdAsc(parent.getId())) {
+            existing.putIfAbsent(sub.getTitle(), sub);
+        }
+        List<PlanImportResponse.SubRow> subRows = new ArrayList<>();
+        for (ParsedTask s : p.subtasks()) {
+            Task match = existing.remove(s.title());
+            boolean done = p.done() || s.done();
+            if (match != null && match.isDone()) {
+                subRows.add(new PlanImportResponse.SubRow(s.title(), SubAction.KEEP, true, match.getEstimateMinutes(),
+                        match.getDueDate(), false));
+                continue;
+            }
+            if (match == null) {
+                if (!dryRun) {
+                    Task sub = newTask(s, parent.getId(), parent.getAreaId(), now);
+                    if (done) {
+                        sub.changeStatus(TaskStatus.DONE, now);
+                    }
+                    taskRepository.save(sub);
+                }
+                subRows.add(new PlanImportResponse.SubRow(s.title(), SubAction.CREATE, done, s.estimateMinutes(),
+                        s.dueDate(), s.scheduled()));
+                continue;
+            }
+            if (!dryRun) {
+                applyChanges(match, s, now);
+                if (done) {
+                    match.changeStatus(TaskStatus.DONE, now);
+                }
+            }
+            subRows.add(new PlanImportResponse.SubRow(s.title(), SubAction.UPDATE, done,
+                    s.estimateMinutes() != null ? s.estimateMinutes() : match.getEstimateMinutes(),
+                    s.dueDate() != null ? s.dueDate() : match.getDueDate(), s.scheduled()));
+        }
+        if (!dryRun) {
+            applyChanges(parent, p, now);
+            List<Task> subs = taskRepository.findByParentIdOrderByIdAsc(parent.getId());
+            if (p.done()) {
+                // 完了の親は、JSON に無いサブタスクも含めてすべて完了にする（未完了のサブタスクが残る完了の親は作れない）
+                subs.forEach(sub -> sub.changeStatus(TaskStatus.DONE, now));
+                parent.changeStatus(TaskStatus.DONE, now);
+            } else if (parent.getStatus() == TaskStatus.TODO && subs.stream().anyMatch(Task::isDone)) {
+                parent.changeStatus(TaskStatus.IN_PROGRESS, now);
+            }
+        }
+        return new PlanImportResponse.Row(Action.UPDATE, parent.getId(), p.title(),
+                p.dueDate() != null ? p.dueDate() : parent.getDueDate(),
+                p.dueDate() != null ? p.dueTime() : parent.getDueTime(),
+                p.priorityGiven() ? p.priority() : parent.getPriority(),
+                p.done(),
+                p.estimateMinutes() != null ? p.estimateMinutes() : parent.getEstimateMinutes(),
+                subRows);
+    }
+
+    private static void applyChanges(Task task, ParsedTask p, Instant now) {
+        if (p.memo() != null) {
+            task.setMemo(p.memo());
+        }
+        if (p.dueDate() != null) {
+            task.setDue(p.dueDate(), p.dueTime());
+        }
+        if (p.priorityGiven()) {
+            task.setPriority(p.priority());
+        }
+        if (p.estimateMinutes() != null) {
+            task.setEstimateMinutes(p.estimateMinutes());
+        }
+        task.touch(now);
     }
 
     /**
@@ -257,8 +359,8 @@ public class PlanImportService {
         }
         Priority prio = parsePriority(path, priority, errors);
         String cleanMemo = memo == null || memo.isBlank() ? null : memo;
-        return new ParsedTask(title.strip(), cleanMemo, date, time, prio, Boolean.TRUE.equals(done), estimateMinutes,
-                subtasks, false);
+        return new ParsedTask(title.strip(), cleanMemo, date, time, prio, priority != null, Boolean.TRUE.equals(done),
+                estimateMinutes, subtasks, false);
     }
 
     private static Priority parsePriority(String path, String priority, List<ApiError.FieldError> errors) {

@@ -30,6 +30,7 @@ const PLAN_TEXT = `分割結果です。
 
 const PREVIEW = {
   created: 1,
+  updated: 0,
   skipped: 1,
   rulesCreated: 0,
   rulesSkipped: 0,
@@ -183,6 +184,64 @@ describe('S6 計画の取り込み', () => {
     expect(requests.find((r) => r.path === '/plan-import?dryRun=true')?.body).toMatchObject({ scheduleSubtasks: false })
   })
 
+  test('再計画では、同じタイトルの未完了タスクを更新できる', async () => {
+    const preview = {
+      ...PREVIEW,
+      created: 0,
+      updated: 1,
+      skipped: 1,
+      tasks: [
+        {
+          action: 'UPDATE',
+          id: 7,
+          title: 'expense-flow Step1: 準備',
+          dueDate: '2026-10-27',
+          dueTime: null,
+          priority: 'HIGH',
+          done: false,
+          estimateMinutes: 180,
+          subtasks: [
+            { title: '環境を作る', action: 'KEEP', done: true, estimateMinutes: 60, dueDate: null, scheduled: false },
+            { title: '型を書く', action: 'UPDATE', done: false, estimateMinutes: 60, dueDate: '2026-10-20', scheduled: true },
+            { title: 'テストを書く', action: 'CREATE', done: false, estimateMinutes: 60, dueDate: '2026-10-27', scheduled: true },
+          ],
+        },
+        { ...PREVIEW.tasks[1], estimateMinutes: 90 },
+      ],
+    }
+    const { requests } = installFakeApi({
+      'GET /tasks/counts': () => EMPTY_COUNTS,
+      'GET /areas': () => AREAS,
+      'POST /plan-import?dryRun=true': () => ({ status: 200, body: preview }),
+      'POST /plan-import?dryRun=false': () => ({ status: 200, body: preview }),
+    })
+    renderApp('/plan')
+    const user = userEvent.setup()
+
+    const option = await screen.findByRole('checkbox', { name: /同じタイトルの未完了タスクは更新する/ })
+    expect(option).not.toBeChecked()
+    await user.click(option)
+    await user.click(screen.getByLabelText(/コードブロックの前後/))
+    await user.paste(PLAN_TEXT)
+    await user.click(screen.getByRole('button', { name: '内容を確認' }))
+
+    const rows = await screen.findByRole('list', { name: '登録する内容' })
+    const items = within(rows).getAllByRole('listitem').filter((li) => li.parentElement === rows)
+    expect(items[0]).toHaveTextContent('更新expense-flow Step1: 準備')
+    expect(items[0]).toHaveTextContent('登録済みのタスクを更新します')
+    expect(items[0]).toHaveTextContent('環境を作る（完了済み・そのまま）')
+    expect(items[0]).toHaveTextContent('テストを書く（追加）')
+    // 更新の設定では、飛ばすのは完了済みのものだけ
+    expect(items[1]).toHaveTextContent('同じタイトルのタスクが完了済みです')
+    // 合計は登録・更新するものだけ（飛ばす行の 90 分は数えない）
+    expect(screen.getByText(/^目安の合計 /)).toHaveTextContent('目安の合計 3h ・ 最後の期限 10/27(火)')
+    expect(requests.find((r) => r.path === '/plan-import?dryRun=true')?.body).toMatchObject({ updateExisting: true })
+
+    await user.click(screen.getByRole('button', { name: '1件を更新' }))
+    expect(await screen.findByText('1件を更新しました（同じタイトルの1件は飛ばしました）')).toBeInTheDocument()
+    expect(requests.find((r) => r.path === '/plan-import?dryRun=false')?.body).toMatchObject({ updateExisting: true })
+  })
+
   test('繰り返しも一緒に確認して登録できる', async () => {
     const ruleRow = {
       action: 'CREATE',
@@ -255,6 +314,12 @@ describe('S6 計画の取り込み', () => {
     expect(readPlanText('{"rules":[{"title":"日報","pattern":{"type":"DAILY"}}]}')).toEqual({
       ok: true,
       plan: { areaName: null, tasks: [], rules: [{ title: '日報', pattern: { type: 'DAILY' } }] },
+    })
+    // バックアップを貼ったら、サブタスクが親として登録されないよう止めて、設定へ案内する
+    const backup = { format: 'mytask-manager-backup', version: 3, tasks: [{ id: 1, title: 'a' }], rules: [], areas: [] }
+    expect(readPlanText(JSON.stringify(backup))).toEqual({
+      ok: false,
+      errors: [expect.stringContaining('これは Orbit のバックアップファイルです')],
     })
     expect(readPlanText('{"tasks":[],"rules":[]}')).toEqual({
       ok: false,

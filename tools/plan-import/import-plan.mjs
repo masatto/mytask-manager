@@ -1,17 +1,19 @@
 // AI が出力した作業分割の JSON（PROMPT.md の形式）を Orbit に登録する。
-// 使い方: node import-plan.mjs plan.json [--dry-run] [--no-schedule] [--base http://127.0.0.1:8080/api]
+// 使い方: node import-plan.mjs plan.json [--dry-run] [--no-schedule] [--update] [--base http://127.0.0.1:8080/api]
 // 期限のないサブタスクには、ステップの期間の中で期限を割り振る（--no-schedule で割り振らない）
+// --update: 同じタイトルの未完了の親タスクがあれば、飛ばさずに更新する（再計画のとき）
 import { readFileSync } from 'node:fs'
 
 const args = process.argv.slice(2)
 const file = args.find((a) => !a.startsWith('--') && args[args.indexOf(a) - 1] !== '--base')
 const dryRun = args.includes('--dry-run')
 const noSchedule = args.includes('--no-schedule')
+const updateExisting = args.includes('--update')
 const baseIndex = args.indexOf('--base')
 const BASE = (baseIndex >= 0 ? args[baseIndex + 1] : 'http://127.0.0.1:8080/api').replace(/\/$/, '')
 
 if (!file) {
-  console.error('使い方: node import-plan.mjs plan.json [--dry-run] [--no-schedule] [--base <Orbit の API の URL>]')
+  console.error('使い方: node import-plan.mjs plan.json [--dry-run] [--no-schedule] [--update] [--base <Orbit の API の URL>]')
   process.exit(1)
 }
 
@@ -79,6 +81,10 @@ async function call(method, path, body) {
 }
 
 const plan = JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, ''))
+if (plan.format != null) {
+  console.error('これは Orbit のバックアップファイルのようです。計画の取り込みには使えません（データを戻すときは、設定の「JSONをインポート」から読み込みます）')
+  process.exit(1)
+}
 const errors = validate(plan)
 if (errors.length > 0) {
   console.error('JSON に問題があります:')
@@ -110,7 +116,7 @@ const tasks = (plan.tasks ?? []).map(({ subtasks, ...t }) => ({ ...t, subtasks: 
 const rules = plan.rules ?? []
 let result
 try {
-  result = await call('POST', `/plan-import?dryRun=${dryRun}`, { areaId, scheduleSubtasks: !noSchedule, tasks, rules })
+  result = await call('POST', `/plan-import?dryRun=${dryRun}`, { areaId, scheduleSubtasks: !noSchedule, updateExisting, tasks, rules })
 } catch (e) {
   console.error(`登録できませんでした。
 ${e.message}`)
@@ -119,13 +125,16 @@ ${e.message}`)
 for (const row of result.tasks) {
   const label = `${row.title}（期限 ${row.dueDate ?? 'なし'}${row.dueTime ? ' ' + row.dueTime : ''}・サブタスク ${row.subtasks.length}件）`
   if (row.action === 'SKIP_DUPLICATE') {
-    console.log(`  飛ばす  ${label} … 同じタイトルの親タスクが既にあります`)
+    const why = updateExisting ? '同じタイトルの親タスクが完了済みです' : '同じタイトルの親タスクが既にあります'
+    console.log(`  飛ばす  ${label} … ${why}`)
     continue
   }
-  console.log(`  ${dryRun ? '登録する' : `登録した #${row.id}`} ${label}`)
+  const verb = row.action === 'UPDATE' ? (dryRun ? '更新する' : '更新した') : dryRun ? '登録する' : '登録した'
+  console.log(`  ${verb}${row.id != null ? ` #${row.id}` : ''} ${label}`)
   for (const sub of row.subtasks) {
     const due = sub.dueDate ? ` 期限 ${sub.dueDate}${sub.scheduled ? '（自動）' : ''}` : ''
-    console.log(`      - ${sub.done || row.done ? '[完了] ' : ''}${sub.title}${due}`)
+    const note = row.action !== 'UPDATE' ? '' : sub.action === 'CREATE' ? '（追加）' : sub.action === 'KEEP' ? '（完了済み・そのまま）' : ''
+    console.log(`      - ${sub.done || row.done ? '[完了] ' : ''}${sub.title}${due}${note}`)
   }
 }
 for (const row of result.rules) {
@@ -140,4 +149,5 @@ for (const row of result.rules) {
     console.log(`      次の予定: ${row.nextDates.join(', ')}`)
   }
 }
-console.log(`${dryRun ? '登録予定' : '登録'} タスク ${result.created}件・繰り返し ${result.rulesCreated}件、飛ばした ${result.skipped + result.rulesSkipped}件`)
+const updated = result.updated > 0 ? `・更新 ${result.updated}件` : ''
+console.log(`${dryRun ? '登録予定' : '登録'} タスク ${result.created}件・繰り返し ${result.rulesCreated}件${updated}、飛ばした ${result.skipped + result.rulesSkipped}件`)
