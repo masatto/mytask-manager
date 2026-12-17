@@ -90,7 +90,8 @@ export function TaskGroups({ groups, showCompletedTime, selectedId, onOpen }: Ta
                         <li key={sub.id} className={styles.subtaskItem}>
                           <TaskRow
                             task={sub}
-                            groupDate={group.date}
+                            // サブタスクは見出しの日付と同じでも期限を出す（並んだサブタスクの中で1つだけ空くと、期限が無いように見えるため）
+                            groupDate={null}
                             showCompletedTime={showCompletedTime}
                             selected={sub.id === selectedId}
                             checked={isChecked(sub, pending)}

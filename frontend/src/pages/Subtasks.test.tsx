@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { Task } from '../api/types.ts'
-import { todayKey } from '../lib/date.ts'
+import { addDays, formatDate, todayKey } from '../lib/date.ts'
 import { EMPTY_COUNTS, installFakeApi, listItem, makeTask } from '../test/fakeApi.ts'
 import { renderApp } from '../test/renderApp.tsx'
 
@@ -98,6 +98,32 @@ describe('サブタスク（一覧）', () => {
 
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
+  })
+
+  test('サブタスクの期限は、見出しの日付と同じでも省かずに出す', async () => {
+    const tomorrow = addDays(today, 1)
+    const later = addDays(today, 5)
+    const step = makeTask({ id: 2, title: '韓国語 Step2: ハングル', dueDate: later })
+    const subs = [
+      makeTask({ id: 21, title: 'Lesson 2', parentId: 2, dueDate: tomorrow }),
+      makeTask({ id: 22, title: 'Lesson 3', parentId: 2, dueDate: later }),
+    ]
+    installFakeApi({
+      'GET /tasks/counts': () => EMPTY_COUNTS,
+      'GET /tasks?view=upcoming': () => ({
+        status: 200,
+        body: {
+          items: [{ ...listItem(step), viewDate: tomorrow, subtasks: subs, progress: { done: 0, total: 2 } }],
+          hasMore: false,
+        },
+      }),
+    })
+    renderApp('/upcoming')
+
+    const list = await screen.findByRole('list', { name: '「韓国語 Step2: ハングル」のサブタスク' })
+    const rows = within(list).getAllByRole('listitem')
+    expect(rows[0]).toHaveTextContent(formatDate(tomorrow))
+    expect(rows[1]).toHaveTextContent(formatDate(later))
   })
 })
 
